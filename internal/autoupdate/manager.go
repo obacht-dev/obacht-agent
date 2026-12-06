@@ -631,7 +631,7 @@ func applyJournal(st *store.UpdateState, j JournalEntry) {
 	}
 	b, _ := json.Marshal(lr)
 	st.LastResultJSON = string(b)
-	if j.isFailure() && j.To != "" {
+	if j.locksVersion() && j.To != "" {
 		st.FailedVersion = j.To
 	}
 	if j.Outcome == OutcomeInstalled && j.To != "" && st.FailedVersion == j.To {

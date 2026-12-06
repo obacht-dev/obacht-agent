@@ -84,6 +84,23 @@ func (j JournalEntry) isFailure() bool {
 	return false
 }
 
+// locksVersion reports whether this result means the release itself is bad,
+// so the device must not try the same version again unattended. Transient
+// trouble (network, a missing index, a concurrent run) only backs off for
+// attemptBackoff; the same version is retried after that.
+func (j JournalEntry) locksVersion() bool {
+	switch j.Outcome {
+	case OutcomeRolledBack, OutcomeRollbackFailed:
+		return true
+	case OutcomeFailed:
+		switch j.ErrorCode {
+		case "signature_rejected", "hash_mismatch", "install_failed", "health_failed", "rollback_failed":
+			return true
+		}
+	}
+	return false
+}
+
 // parseJournal strictly validates one journal file. Everything it returns
 // is safe to report (fixed vocabularies, versions, RFC3339 times).
 func parseJournal(b []byte) (JournalEntry, error) {
