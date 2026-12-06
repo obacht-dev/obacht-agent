@@ -22,6 +22,7 @@ import (
 
 	"github.com/obacht-dev/obacht-agent/internal/api"
 	"github.com/obacht-dev/obacht-agent/internal/audit"
+	"github.com/obacht-dev/obacht-agent/internal/autoupdate"
 	"github.com/obacht-dev/obacht-agent/internal/bootstrap"
 	"github.com/obacht-dev/obacht-agent/internal/config"
 	"github.com/obacht-dev/obacht-agent/internal/files"
@@ -48,6 +49,12 @@ func main() {
 	// (trusted) binary to check a new release before swapping it in.
 	if len(os.Args) > 1 && os.Args[1] == "verify-release" {
 		os.Exit(runVerifyRelease(os.Args[2:]))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "verify-release-index" {
+		os.Exit(runVerifyReleaseIndex(os.Args[2:], os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "version" {
+		os.Exit(runVersion(os.Stdout))
 	}
 
 	var (
@@ -121,6 +128,13 @@ func main() {
 		Params:        map[string]any{"version": agentVersion},
 	})
 
+	// Auto-update policy defaults (contract C4). Must run BEFORE bootstrap:
+	// "no device_jwt yet" is what marks a fresh install (default auto); a
+	// device that already enrolled gets "unset" until the owner decides.
+	if err := autoupdate.EnsureDefaults(ctx, st, auditW); err != nil {
+		log.Warn("auto-update defaults", "err", err)
+	}
+
 	tok, err := bootstrap.Run(ctx, log.With("component", "bootstrap"), st, cfg, agentVersion)
 	if err != nil && !errors.Is(err, bootstrap.ErrSkipped) {
 		// Bootstrap failure is logged but not fatal: the device may simply
@@ -187,7 +201,19 @@ func main() {
 	// signing key. Runs before the trust store is first read below.
 	importUserKeysOnce(ctx, st, cfg.Paths.UserKeysDir, auditW, log)
 
+	// Agent auto-update (contract C4): own goroutine, never blocks reconcile
+	// or sync. Status works everywhere; Run only schedules on linux.
+	updMgr := autoupdate.New(autoupdate.Options{
+		Store:    st,
+		Audit:    auditW,
+		Log:      log.With("component", "autoupdate"),
+		DeviceID: cfg.Server.DeviceID,
+		Version:  agentVersion,
+		Busy:     rec,
+	})
+
 	ipcSrv := ipc.New(cfg.Paths.Socket, st, rec, log.With("component", "ipc"))
+	ipcSrv.SetUpdates(updMgr)
 	ipcSrv.SetIngress(ingMgr)
 	ipcSrv.SetAudit(auditW)
 	ipcSrv.SetVersion(agentVersion)
@@ -210,6 +236,10 @@ func main() {
 		syncer := syncpkg.New(wsClient, st, rec, cfg.Server.DeviceID, agentVersion, log.With("component", "sync"), auditW)
 		syncer.SetCompose(composeDrv)
 		syncer.SetWireguardIPOverride(cfg.Telemetry.WireguardIP)
+		// Update status rides along in observed_state; status changes
+		// (check, journal, policy) push immediately.
+		syncer.SetUpdates(updMgr)
+		updMgr.SetOnChange(syncer.PushNow)
 
 		// Device-responsiveness wiring (PLAN-DEVICE-RESPONSIVENESS-V1):
 		// real state transitions push observed snapshots immediately (A2),
@@ -252,6 +282,7 @@ func main() {
 	}
 
 	go rec.Run(ctx)
+	go updMgr.Run(ctx)
 
 	<-ctx.Done()
 	log.Info("agent shutting down")

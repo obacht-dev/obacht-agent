@@ -18,6 +18,8 @@ package reconciler
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -107,6 +109,17 @@ type Reconciler struct {
 	workActive      string
 	workActiveFirst bool
 	workKick        chan struct{}
+
+	// Real-work tracking for HasPendingWork (the agent auto-update's busy
+	// gate). handled holds, per instance, the workSig the reconciler last
+	// acted on; a job or an inline stop/remove/system apply whose instance
+	// differs from it is real work, the steady-state no-op re-checks are
+	// not. Empty after a restart, so the first convergence after start
+	// counts as work. Guarded by workMu.
+	handled        map[string]string
+	workActiveReal bool
+	workActiveSig  string
+	inlineActive   int
 }
 
 // applyJob carries everything the worker needs so steady-state drains do no
@@ -119,6 +132,18 @@ type applyJob struct {
 	instanceID   string
 	observed     map[string]container.ManagedContainer
 	firstInstall bool
+	// real: the instance differs from what the reconciler last acted on
+	// (or it is a first install); sig is its workSig at enqueue time.
+	real bool
+	sig  string
+}
+
+// workSig identifies the desired state of an instance as far as the
+// reconciler acts on it. A change of any part (template upgrade, config
+// change, desired-state flip) makes the next apply real work.
+func workSig(inst store.Instance) string {
+	h := sha256.Sum256([]byte(inst.ConfigJSON))
+	return string(inst.DesiredState) + "\x00" + inst.TemplateID + "\x00" + inst.Version + "\x00" + hex.EncodeToString(h[:])
 }
 
 // IngressApplier is the subset of the ingress manager the reconciler uses.
@@ -142,6 +167,7 @@ func New(st *store.Store, docker *container.Driver, log *slog.Logger, interval t
 		ingressTrigger: make(chan struct{}, 1),
 		workPending:    map[string]bool{},
 		workKick:       make(chan struct{}, 1),
+		handled:        map[string]string{},
 		prog:           progress.Nop{},
 	}
 }
@@ -257,6 +283,60 @@ func (r *Reconciler) ActiveWork() (active string, queued []string) {
 	return active, queued
 }
 
+// HasPendingWork reports whether the reconciler is doing, or has queued,
+// real work: a first install, an upgrade, a config change, a reinstall, a
+// stop or a remove, in the worker or inline in the pass. Unlike ActiveWork
+// (UI, first installs only) this is the gate for anything that must not
+// interrupt an apply, e.g. the agent auto-update restarting the agent. The
+// cheap no-op re-checks of unchanged instances do not count.
+func (r *Reconciler) HasPendingWork() bool {
+	r.workMu.Lock()
+	defer r.workMu.Unlock()
+	if r.inlineActive > 0 || (r.workActive != "" && r.workActiveReal) {
+		return true
+	}
+	for _, j := range r.workQueue {
+		if j.real {
+			return true
+		}
+	}
+	return false
+}
+
+// beginInline marks an inline (pass) action on inst as real work while it
+// runs when inst differs from what was last handled. endInline records it
+// as handled.
+func (r *Reconciler) beginInline(inst store.Instance) (sig string, real bool) {
+	sig = workSig(inst)
+	r.workMu.Lock()
+	defer r.workMu.Unlock()
+	real = r.handled[inst.ID] != sig
+	if real {
+		r.inlineActive++
+	}
+	return sig, real
+}
+
+func (r *Reconciler) endInline(instanceID, sig string, real bool) {
+	r.workMu.Lock()
+	defer r.workMu.Unlock()
+	if real {
+		r.inlineActive--
+	}
+	r.handled[instanceID] = sig
+}
+
+// pruneHandled drops handled entries of instances that no longer exist.
+func (r *Reconciler) pruneHandled(keep map[string]struct{}) {
+	r.workMu.Lock()
+	defer r.workMu.Unlock()
+	for id := range r.handled {
+		if _, ok := keep[id]; !ok && !r.workPending[id] && r.workActive != id {
+			delete(r.handled, id)
+		}
+	}
+}
+
 // workerBusyWith reports whether the worker currently applies or has queued
 // the given instance. The pass uses it to defer stop/remove handling —
 // exactly the wait an inline pass used to impose — so Apply and Remove can
@@ -335,14 +415,28 @@ func (r *Reconciler) runIngressLoop(ctx context.Context) {
 // are reported as "queued" so the UI can render a waiting badge; healthy
 // steady-state re-reconciles are not (that would be noise).
 func (r *Reconciler) enqueueApply(inst store.Instance, observed map[string]container.ManagedContainer) {
+	first := isFirstInstallState(inst.ObservedState)
+	sig := workSig(inst)
 	r.workMu.Lock()
+	real := first || r.handled[inst.ID] != sig
 	if r.workPending[inst.ID] || r.workActive == inst.ID {
+		// Deduped, but the instance may have changed since that job was
+		// queued or started (the job re-reads the row, so it applies the
+		// change): keep its real-work flag honest.
+		if r.workActive == inst.ID && r.workActiveSig != sig {
+			r.workActiveReal = true
+		}
+		for i := range r.workQueue {
+			if j := &r.workQueue[i]; j.instanceID == inst.ID && j.sig != sig {
+				j.sig = sig
+				j.real = j.real || real
+			}
+		}
 		r.workMu.Unlock()
 		return
 	}
-	first := isFirstInstallState(inst.ObservedState)
 	r.workPending[inst.ID] = true
-	r.workQueue = append(r.workQueue, applyJob{instanceID: inst.ID, observed: observed, firstInstall: first})
+	r.workQueue = append(r.workQueue, applyJob{instanceID: inst.ID, observed: observed, firstInstall: first, real: real, sig: sig})
 	busy := r.workActive != ""
 	r.workMu.Unlock()
 
@@ -375,24 +469,14 @@ func (r *Reconciler) runApplyWorker(ctx context.Context) {
 		case <-r.workKick:
 		}
 		for {
-			r.workMu.Lock()
-			if len(r.workQueue) == 0 {
-				r.workMu.Unlock()
+			job, ok := r.takeJob()
+			if !ok {
 				break
 			}
-			job := r.workQueue[0]
-			r.workQueue = r.workQueue[1:]
-			delete(r.workPending, job.instanceID)
-			r.workActive = job.instanceID
-			r.workActiveFirst = job.firstInstall
-			r.workMu.Unlock()
 
 			changed := r.applyOne(ctx, job)
 
-			r.workMu.Lock()
-			r.workActive = ""
-			r.workActiveFirst = false
-			r.workMu.Unlock()
+			r.finishJob(job)
 
 			if changed {
 				// A fresh install registers services the ingress may be
@@ -407,6 +491,36 @@ func (r *Reconciler) runApplyWorker(ctx context.Context) {
 			}
 		}
 	}
+}
+
+// takeJob pops the next job and marks it active.
+func (r *Reconciler) takeJob() (applyJob, bool) {
+	r.workMu.Lock()
+	defer r.workMu.Unlock()
+	if len(r.workQueue) == 0 {
+		return applyJob{}, false
+	}
+	job := r.workQueue[0]
+	r.workQueue = r.workQueue[1:]
+	delete(r.workPending, job.instanceID)
+	r.workActive = job.instanceID
+	r.workActiveFirst = job.firstInstall
+	r.workActiveReal = job.real
+	r.workActiveSig = job.sig
+	return job, true
+}
+
+// finishJob clears the active job and records it as handled, whatever the
+// outcome: an instance that keeps failing is retried every pass but must
+// not count as pending work forever.
+func (r *Reconciler) finishJob(job applyJob) {
+	r.workMu.Lock()
+	defer r.workMu.Unlock()
+	r.handled[job.instanceID] = r.workActiveSig
+	r.workActive = ""
+	r.workActiveFirst = false
+	r.workActiveReal = false
+	r.workActiveSig = ""
 }
 
 // applyOne converges a single container/compose instance towards installed.
@@ -515,13 +629,18 @@ func (r *Reconciler) reconcile(ctx context.Context, syncApply bool) error {
 			if !syncApply && r.workerBusyWith(inst.ID) {
 				continue
 			}
+			sig, real := r.beginInline(inst)
 			if inst.Runtime == store.RuntimeContainer {
 				changed = r.reconcileContainerDown(ctx, inst) || changed
 			} else {
 				changed = r.reconcileComposeDown(ctx, inst) || changed
 			}
+			r.endInline(inst.ID, sig, real)
 		case store.RuntimeSystem:
-			if r.reconcileSystem(ctx, inst) {
+			sig, real := r.beginInline(inst)
+			ok := r.reconcileSystem(ctx, inst)
+			r.endInline(inst.ID, sig, real)
+			if ok {
 				inst.ObservedState = "installed"
 				r.collectReadiness(inst, boundService, &steady)
 			}
@@ -529,6 +648,8 @@ func (r *Reconciler) reconcile(ctx context.Context, syncApply bool) error {
 			r.log.Warn("unknown runtime, skipping", "instance", inst.ID, "runtime", inst.Runtime)
 		}
 	}
+
+	r.pruneHandled(desiredIDs)
 
 	// Garbage-collect orphaned host-service launchd jobs (macOS): a host service
 	// left behind by a wiped/re-enrolled SSOT keeps running and can hold a port

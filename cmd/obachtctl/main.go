@@ -552,7 +552,7 @@ func (r *runtime) cmdAudit(ctx context.Context, args []string) {
 
 func (r *runtime) cmdSystem(ctx context.Context, args []string) {
 	if len(args) == 0 {
-		die("usage: obachtctl system <status|set-power-mode|unlock-power|lock-power|update-agent>")
+		die("usage: obachtctl system <status|set-power-mode|unlock-power|lock-power|update-agent|update-policy|update-status|check-updates>")
 	}
 	switch args[0] {
 	case "status":
@@ -570,6 +570,22 @@ func (r *runtime) cmdSystem(ctx context.Context, args []string) {
 		r.systemLockPower(ctx, args[1:])
 	case "update-agent":
 		r.systemUpdateAgent(ctx, args[1:])
+	case "update-policy":
+		r.systemUpdatePolicy(ctx, args[1:])
+	case "update-status":
+		r.requireIPC()
+		code, body, err := r.doIPC(ctx, http.MethodGet, "/v1/admin/system/update-status", nil)
+		if err != nil {
+			die("%v", err)
+		}
+		emit(code, body)
+	case "check-updates":
+		r.requireIPC()
+		code, body, err := r.doIPC(ctx, http.MethodPost, "/v1/admin/system/check-updates", nil)
+		if err != nil {
+			die("%v", err)
+		}
+		emit(code, body)
 	default:
 		die("unknown system subcommand: %s", args[0])
 	}
@@ -610,6 +626,52 @@ func (r *runtime) systemUpdateAgent(ctx context.Context, args []string) {
 	if err := cmd.Run(); err != nil {
 		die("obacht-self-update failed: %v", err)
 	}
+}
+
+// systemUpdatePolicy sets the auto-update policy over IPC (contract C6).
+// The agent validates the values; this only checks the obvious mistakes
+// early. The ring is settable only here (never via signed mutation).
+func (r *runtime) systemUpdatePolicy(ctx context.Context, args []string) {
+	fs := flag.NewFlagSet("system update-policy", flag.ExitOnError)
+	agent := fs.String("agent", "", "agent updates: auto|manual")
+	templates := fs.String("templates", "", "template updates: auto|manual")
+	ring := fs.String("ring", "", "rollout ring: stable|canary")
+	_ = fs.Parse(args)
+	if fs.NArg() > 0 {
+		die("unexpected argument %q", fs.Arg(0))
+	}
+	body := map[string]any{}
+	for _, f := range []struct {
+		name, val string
+		allowed   []string
+	}{
+		{"agent", *agent, []string{"auto", "manual"}},
+		{"templates", *templates, []string{"auto", "manual"}},
+		{"ring", *ring, []string{"stable", "canary"}},
+	} {
+		if f.val == "" {
+			continue
+		}
+		ok := false
+		for _, a := range f.allowed {
+			if f.val == a {
+				ok = true
+			}
+		}
+		if !ok {
+			die("--%s must be one of %s, got %q", f.name, strings.Join(f.allowed, "|"), f.val)
+		}
+		body[f.name] = f.val
+	}
+	if len(body) == 0 {
+		die("usage: obachtctl system update-policy [--agent auto|manual] [--templates auto|manual] [--ring stable|canary]")
+	}
+	r.requireIPC()
+	code, out, err := r.doIPC(ctx, http.MethodPost, "/v1/admin/system/update-policy", body)
+	if err != nil {
+		die("%v", err)
+	}
+	emit(code, out)
 }
 
 // systemSetPowerMode toggles the power_mode flag in system_settings.
@@ -1272,6 +1334,11 @@ func usage(w *os.File) {
 	fmt.Fprintln(w, "  ingress reload                           force a Caddy reload")
 	fmt.Fprintln(w, "  audit tail [--n N]                       show recent audit entries (newest first)")
 	fmt.Fprintln(w, "  system status                            show agent runtime + counters")
+	fmt.Fprintln(w, "  system update-agent [--version=vX.Y.Z|latest]  update the agent now (manual)")
+	fmt.Fprintln(w, "  system update-policy [--agent auto|manual] [--templates auto|manual] [--ring stable|canary]")
+	fmt.Fprintln(w, "                                           set the automatic update policy")
+	fmt.Fprintln(w, "  system update-status                     show the auto-update status (JSON)")
+	fmt.Fprintln(w, "  system check-updates                     check for a new agent release now")
 	fmt.Fprintln(w, "  service list                             list custom systemd services (JSON)")
 	fmt.Fprintln(w, "  service start|stop|restart|reload|enable|disable --name=UNIT.service")
 	fmt.Fprintln(w, "                                           control a systemd unit (requires Power Mode)")

@@ -37,6 +37,7 @@ import (
 
 	"github.com/obacht-dev/obacht-agent/internal/api"
 	"github.com/obacht-dev/obacht-agent/internal/audit"
+	"github.com/obacht-dev/obacht-agent/internal/autoupdate"
 	"github.com/obacht-dev/obacht-agent/internal/enckey"
 	"github.com/obacht-dev/obacht-agent/internal/manifest"
 	"github.com/obacht-dev/obacht-agent/internal/runtime/compose"
@@ -102,6 +103,11 @@ type Syncer struct {
 	verifier   *signedmut.Verifier
 	ingress    IngressManager
 
+	// Optional — agent auto-update (contract C4/C7). Supplies
+	// payload.system.update and gates the auto-update.agent.v1 capability;
+	// signed device.set_update_policy notifies it. Nil-safe.
+	updates UpdateManager
+
 	// pushNow coalesces immediate observed-state push requests (reconciler
 	// change notifier). Buffered(1): a kick during an in-flight push simply
 	// schedules one more.
@@ -124,6 +130,17 @@ type progStamp struct {
 // progressThrottle is the minimum interval between two progress events for
 // the same instance and phase.
 const progressThrottle = 2 * time.Second
+
+// UpdateManager is the subset of *autoupdate.Manager the syncer uses.
+type UpdateManager interface {
+	Enabled() bool
+	Status(ctx context.Context) autoupdate.Status
+	PolicyChanged()
+}
+
+// SetUpdates attaches the auto-update manager (status, capability, policy
+// change notification).
+func (s *Syncer) SetUpdates(u UpdateManager) { s.updates = u }
 
 // SetCompose attaches the compose driver so observed-state pushes can
 // include per-service health for bundle instances.
@@ -389,6 +406,11 @@ func (s *Syncer) sendRegister() {
 	if runtime.GOOS == "linux" && s.powerModeEnabled() {
 		capabilities = append(capabilities, "runtime.system")
 	}
+	// Agent auto-update (contract C7): linux only; on macOS the Mac app
+	// ships the agent and the status reports policy "external".
+	if s.updates != nil && s.updates.Enabled() {
+		capabilities = append(capabilities, autoupdate.Capability)
+	}
 	// Device encryption identity (ANALYSE-E2E-PARAMS-ENCRYPTION §4 Schritt 2):
 	// publish the X25519 pubkey so clients can later encrypt secret-typed
 	// config values to this device. enc-key.v1 = "key published"; the
@@ -618,11 +640,8 @@ func (s *Syncer) pushObserved(ctx context.Context) {
 	// SECURITY: keep this map tightly scoped — it lands in the device row
 	// in plaintext. Do not add anything secret-shaped here. If you need
 	// to add a new setting, route it through internal/redact first.
-	if settings, err := s.store.AllSystemSettings(ctx); err == nil {
-		payload["system"] = map[string]any{
-			"power_mode":    settings["power_mode"] == "true",
-			"security_mode": settings["security_mode"],
-		}
+	if sys := s.systemPayload(ctx); sys != nil {
+		payload["system"] = sys
 	}
 
 	// F2c: snapshot of admin-installed systemd units. Read-only via D-Bus
@@ -650,4 +669,26 @@ func (s *Syncer) pushObserved(ctx context.Context) {
 	if err := s.client.Emit("agent:observed_state", payload); err != nil {
 		s.log.Debug("emit observed_state", "err", err)
 	}
+}
+
+// systemPayload builds payload.system of agent:observed_state. nil when the
+// settings cannot be read (the api then keeps its previous snapshot).
+//
+// SECURITY: keep this map tightly scoped — it lands in the device row in
+// plaintext. Do not add anything secret-shaped here. `update` is the C7
+// status object: fixed vocabularies, versions and timestamps only (plus the
+// signed release notes, capped at 500 chars).
+func (s *Syncer) systemPayload(ctx context.Context) map[string]any {
+	settings, err := s.store.AllSystemSettings(ctx)
+	if err != nil {
+		return nil
+	}
+	sys := map[string]any{
+		"power_mode":    settings["power_mode"] == "true",
+		"security_mode": settings["security_mode"],
+	}
+	if s.updates != nil {
+		sys["update"] = s.updates.Status(ctx)
+	}
+	return sys
 }

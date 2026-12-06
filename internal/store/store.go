@@ -71,6 +71,14 @@ func (s *Store) Close() error { return s.db.Close() }
 // DB exposes the underlying handle for ad-hoc queries (mostly for tests).
 func (s *Store) DB() *sql.DB { return s.db }
 
+// migrate applies the embedded migrations in name order.
+//
+// RULE: agent SQLite migrations must stay additive (new tables, new columns
+// with defaults, new indexes). Never drop, rename or retype a column, and
+// never change the meaning of existing values. The self-update wrapper rolls
+// back the binary on a failed update but NOT the database, so an older
+// binary must keep working on a DB that a newer binary already migrated.
+// It ignores tables and columns it does not know about.
 func (s *Store) migrate(ctx context.Context) error {
 	entries, err := migrationsFS.ReadDir("migrations")
 	if err != nil {
