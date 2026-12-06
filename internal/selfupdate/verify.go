@@ -3,6 +3,7 @@ package selfupdate
 import (
 	"errors"
 	"fmt"
+	"io"
 
 	"github.com/obacht-dev/obacht-agent/internal/trust"
 )
@@ -14,16 +15,27 @@ import (
 var ErrNoKeys = errors.New("no release signing keys trusted")
 
 // LoadReleaseKeys returns the embedded release keys plus any operator keys
-// dropped under ReleaseTrustDir. A missing dir is not an error.
+// dropped under ReleaseTrustDir. A missing dir is not an error. The dir is
+// only honoured when it and every key file in it are root-owned, not
+// symlinks and not group/world-writable; otherwise it is ignored with a
+// warning on stderr and only the embedded keys are returned (fail closed:
+// a bad drop-in never adds trust). The error return is kept for API
+// stability and is currently always nil.
 func LoadReleaseKeys() ([]trust.KeyEntry, error) {
+	return loadReleaseKeysFrom(releaseTrustDir, releaseTrustOwnerUID, releaseTrustWarn), nil
+}
+
+func loadReleaseKeysFrom(dir string, ownerUID uint32, warn io.Writer) []trust.KeyEntry {
 	keys := make([]trust.KeyEntry, 0, len(EmbeddedReleaseKeys))
 	keys = append(keys, EmbeddedReleaseKeys...)
-	extra, err := trust.LoadFromDir(ReleaseTrustDir)
+	extra, err := loadReleaseTrustDir(dir, ownerUID)
 	if err != nil {
-		return nil, fmt.Errorf("load %s: %w", ReleaseTrustDir, err)
+		if warn != nil {
+			fmt.Fprintf(warn, "warning: ignoring %s: %v\n", dir, err)
+		}
+		return keys
 	}
-	keys = append(keys, extra...)
-	return keys, nil
+	return append(keys, extra...)
 }
 
 // VerifyFile checks that sig is a valid minisign signature over content

@@ -49,6 +49,12 @@ func main() {
 	if len(os.Args) > 1 && os.Args[1] == "verify-release" {
 		os.Exit(runVerifyRelease(os.Args[2:]))
 	}
+	if len(os.Args) > 1 && os.Args[1] == "verify-release-index" {
+		os.Exit(runVerifyReleaseIndex(os.Args[2:], os.Stdout, os.Stderr))
+	}
+	if len(os.Args) > 1 && os.Args[1] == "version" {
+		os.Exit(runVersion(os.Stdout))
+	}
 
 	var (
 		configPath  = flag.String("config", "", "path to agent.yml (default: /etc/obacht/agent.yml)")
