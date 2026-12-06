@@ -37,16 +37,20 @@ type Domain struct {
 
 // IngressBinding is one row in `ingress_bindings`.
 //
-// Either (InstanceID + ServiceName) OR LocalPort identifies the upstream:
-//   - service binding:  InstanceID + ServiceName set, LocalPort == 0
-//   - local-port proxy: LocalPort > 0,  InstanceID/ServiceName empty
+// Exactly one of three targets is set:
+//   - service binding:  InstanceID + ServiceName set
+//   - local-port proxy: LocalPort > 0
+//   - redirect:         RedirectURL set (301 to that URL; RedirectPreservePath
+//     appends the request URI)
 type IngressBinding struct {
-	Domain      string
-	InstanceID  string
-	ServiceName string
-	LocalPort   int
-	Mode        string
-	PathPrefix  string
+	Domain               string
+	InstanceID           string
+	ServiceName          string
+	LocalPort            int
+	RedirectURL          string
+	RedirectPreservePath bool
+	Mode                 string
+	PathPrefix           string
 }
 
 // InstanceService is one row in `instance_services`.
@@ -225,11 +229,18 @@ func (s *Store) UpsertBinding(ctx context.Context, b IngressBinding) error {
 	}
 	hasService := b.InstanceID != "" && b.ServiceName != ""
 	hasLocal := b.LocalPort > 0
-	if !hasService && !hasLocal {
-		return errors.New("binding needs either instance_id+service_name or local_port")
+	hasRedirect := b.RedirectURL != ""
+	kinds := 0
+	for _, h := range []bool{hasService, hasLocal, hasRedirect} {
+		if h {
+			kinds++
+		}
 	}
-	if hasService && hasLocal {
-		return errors.New("binding cannot set both instance/service and local_port")
+	if kinds == 0 {
+		return errors.New("binding needs either instance_id+service_name, local_port or redirect_url")
+	}
+	if kinds > 1 {
+		return errors.New("binding must set exactly one of instance/service, local_port or redirect_url")
 	}
 	if b.Mode == "" {
 		b.Mode = "root"
@@ -239,16 +250,24 @@ func (s *Store) UpsertBinding(ctx context.Context, b IngressBinding) error {
 		instPtr = b.InstanceID
 		svcPtr = b.ServiceName
 	}
+	preserve := 0
+	if hasRedirect && b.RedirectPreservePath {
+		preserve = 1
+	}
+	// Every target column is overwritten on conflict, so switching a domain
+	// from one kind to another never leaves a stale target behind.
 	_, err := s.db.ExecContext(ctx, `
-		INSERT INTO ingress_bindings(domain, instance_id, service_name, local_port, mode, path_prefix)
-		VALUES(?, ?, ?, ?, ?, ?)
+		INSERT INTO ingress_bindings(domain, instance_id, service_name, local_port, redirect_url, redirect_preserve_path, mode, path_prefix)
+		VALUES(?, ?, ?, ?, ?, ?, ?, ?)
 		ON CONFLICT(domain) DO UPDATE SET
-			instance_id  = excluded.instance_id,
-			service_name = excluded.service_name,
-			local_port   = excluded.local_port,
-			mode         = excluded.mode,
-			path_prefix  = excluded.path_prefix
-	`, b.Domain, instPtr, svcPtr, b.LocalPort, b.Mode, b.PathPrefix)
+			instance_id            = excluded.instance_id,
+			service_name           = excluded.service_name,
+			local_port             = excluded.local_port,
+			redirect_url           = excluded.redirect_url,
+			redirect_preserve_path = excluded.redirect_preserve_path,
+			mode                   = excluded.mode,
+			path_prefix            = excluded.path_prefix
+	`, b.Domain, instPtr, svcPtr, b.LocalPort, b.RedirectURL, preserve, b.Mode, b.PathPrefix)
 	if err != nil {
 		return fmt.Errorf("upsert binding %s: %w", b.Domain, err)
 	}
@@ -268,6 +287,8 @@ func (s *Store) ListBindings(ctx context.Context) ([]IngressBinding, error) {
 		       COALESCE(instance_id,''),
 		       COALESCE(service_name,''),
 		       COALESCE(local_port,0),
+		       COALESCE(redirect_url,''),
+		       COALESCE(redirect_preserve_path,0),
 		       mode,
 		       COALESCE(path_prefix,'')
 		FROM ingress_bindings ORDER BY domain ASC`)
@@ -278,9 +299,11 @@ func (s *Store) ListBindings(ctx context.Context) ([]IngressBinding, error) {
 	var out []IngressBinding
 	for rows.Next() {
 		var b IngressBinding
-		if err := rows.Scan(&b.Domain, &b.InstanceID, &b.ServiceName, &b.LocalPort, &b.Mode, &b.PathPrefix); err != nil {
+		var preserve int
+		if err := rows.Scan(&b.Domain, &b.InstanceID, &b.ServiceName, &b.LocalPort, &b.RedirectURL, &preserve, &b.Mode, &b.PathPrefix); err != nil {
 			return nil, err
 		}
+		b.RedirectPreservePath = preserve != 0
 		out = append(out, b)
 	}
 	return out, rows.Err()

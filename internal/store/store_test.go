@@ -104,3 +104,33 @@ func TestSetServiceReady(t *testing.T) {
 		t.Fatalf("starting via list: %+v", list)
 	}
 }
+
+// UpsertBinding enforces exactly one target and overwrites every target
+// column on conflict, so a redirect never survives a rebind.
+func TestUpsertBindingRedirectExclusive(t *testing.T) {
+	ctx := context.Background()
+	st, err := Open(ctx, filepath.Join(t.TempDir(), "agent.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	if err := st.UpsertDomain(ctx, "a.example.com", DomainStatusReady); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertBinding(ctx, IngressBinding{Domain: "a.example.com", RedirectURL: "https://b.example.org/", RedirectPreservePath: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertBinding(ctx, IngressBinding{Domain: "a.example.com", RedirectURL: "https://b.example.org/", LocalPort: 80}); err == nil {
+		t.Error("redirect + local_port must be rejected")
+	}
+	if err := st.UpsertBinding(ctx, IngressBinding{Domain: "a.example.com", LocalPort: 3000}); err != nil {
+		t.Fatal(err)
+	}
+	binds, err := st.ListBindings(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(binds) != 1 || binds[0].LocalPort != 3000 || binds[0].RedirectURL != "" || binds[0].RedirectPreservePath {
+		t.Fatalf("stale redirect after rebind: %#v", binds)
+	}
+}
