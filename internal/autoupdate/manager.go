@@ -632,10 +632,10 @@ func applyJournal(st *store.UpdateState, j JournalEntry) {
 	b, _ := json.Marshal(lr)
 	st.LastResultJSON = string(b)
 	if j.locksVersion() && j.To != "" {
-		st.FailedVersion = j.To
+		st.FailedVersion = failedAdd(st.FailedVersion, j.To)
 	}
-	if j.Outcome == OutcomeInstalled && j.To != "" && st.FailedVersion == j.To {
-		st.FailedVersion = ""
+	if j.Outcome == OutcomeInstalled && j.To != "" && failedContains(st.FailedVersion, j.To) {
+		st.FailedVersion = failedRemove(st.FailedVersion, j.To)
 	}
 	if st.AttemptingVersion != "" && (j.To == st.AttemptingVersion || j.Trigger == "auto") {
 		st.AttemptingVersion = ""
@@ -696,7 +696,7 @@ func (m *Manager) settle(ctx context.Context) bool {
 			}
 			b, _ := json.Marshal(lr)
 			st.LastResultJSON = string(b)
-			st.FailedVersion = st.AttemptingVersion
+			st.FailedVersion = failedAdd(st.FailedVersion, st.AttemptingVersion)
 			st.AttemptingVersion = ""
 			changed = true
 			m.log.Warn("auto-update: no result from wrapper, marking version failed", "version", lr.To)
@@ -765,7 +765,7 @@ func (m *Manager) Status(ctx context.Context) Status {
 		}
 	}
 	a.BlockedReason = st.BlockedReason
-	a.FailedVersion = st.FailedVersion
+	a.FailedVersion = failedLast(st.FailedVersion)
 	a.LastCheckAt = rfc3339(st.LastCheckAt)
 	a.LastCheckError = st.LastCheckError
 	a.NextCheckAt = rfc3339(m.getNextCheck())

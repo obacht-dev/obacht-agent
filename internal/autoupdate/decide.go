@@ -76,7 +76,7 @@ func decide(d decision) (install bool, reason string) {
 			return false, BlockedMinFrom
 		}
 	}
-	if d.FailedVersion != "" && d.FailedVersion == v {
+	if failedContains(d.FailedVersion, v) {
 		return false, BlockedFailedBefore
 	}
 	if d.AttemptingVersion != "" {
