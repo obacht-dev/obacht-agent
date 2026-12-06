@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/obacht-dev/obacht-agent/internal/audit"
+	"github.com/obacht-dev/obacht-agent/internal/autoupdate"
 	"github.com/obacht-dev/obacht-agent/internal/basicauth"
 	"github.com/obacht-dev/obacht-agent/internal/manifest"
 	"github.com/obacht-dev/obacht-agent/internal/redirect"
@@ -299,6 +300,25 @@ func (s *Syncer) dispatchSignedMutation(ctx context.Context, m *signedmut.Mutati
 			return err
 		}
 		s.rec.Trigger()
+		return nil
+
+	case "device.set_update_policy":
+		// Contract C5: the owner's update policy. Strictly validated (only
+		// agent/templates, each auto|manual, at least one; unset and the
+		// ring are not settable here). The signed-mutation audit entry
+		// written by the caller records it; the change is pushed at once so
+		// the UI drops the "unset" prompt without waiting for the tick.
+		change, err := autoupdate.ParseSignedPolicyParams(m.Params)
+		if err != nil {
+			return err
+		}
+		if err := autoupdate.ApplyPolicy(ctx, s.store, change); err != nil {
+			return err
+		}
+		if s.updates != nil {
+			s.updates.PolicyChanged()
+		}
+		s.PushNow()
 		return nil
 
 	default:

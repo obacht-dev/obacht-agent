@@ -34,6 +34,7 @@ import (
 	"time"
 
 	"github.com/obacht-dev/obacht-agent/internal/audit"
+	"github.com/obacht-dev/obacht-agent/internal/autoupdate"
 	"github.com/obacht-dev/obacht-agent/internal/basicauth"
 	"github.com/obacht-dev/obacht-agent/internal/redact"
 	"github.com/obacht-dev/obacht-agent/internal/runtime/system"
@@ -73,6 +74,10 @@ type Server struct {
 	// (runtime.system ↔ power_mode) reach the backend without a restart.
 	settingChangedMu       sync.Mutex
 	onSystemSettingChanged func(key string)
+
+	// updates is the agent auto-update manager (contract C6). nil = the
+	// update endpoints answer 503.
+	updates UpdateManager
 
 	srv *http.Server
 }
@@ -129,6 +134,17 @@ func (s *Server) nudgeIngressLoop() {
 		it.TriggerIngress()
 	}
 }
+
+// UpdateManager is the subset of *autoupdate.Manager the IPC layer uses.
+type UpdateManager interface {
+	Status(ctx context.Context) autoupdate.Status
+	CheckNow() error
+	PolicyChanged()
+}
+
+// SetUpdates wires the auto-update manager for the update-policy,
+// update-status and check-updates endpoints. Must be called before Listen.
+func (s *Server) SetUpdates(u UpdateManager) { s.updates = u }
 
 // SetAudit wires the audit writer used by mutating handlers.
 func (s *Server) SetAudit(w *audit.Writer) { s.audit = w }
@@ -307,6 +323,11 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("GET /v1/system/status", s.systemStatus)
 	// Phase S3: power-mode toggle (writes to system_settings via audit hook).
 	mux.HandleFunc("POST /v1/admin/system/settings", admin(s.adminSetSystemSetting))
+	// Agent auto-update (contract C6). Dedicated endpoints with their own
+	// value validation; the generic settings allow-list above stays closed.
+	mux.HandleFunc("POST /v1/admin/system/update-policy", admin(s.adminSetUpdatePolicy))
+	mux.HandleFunc("GET /v1/admin/system/update-status", admin(s.adminUpdateStatus))
+	mux.HandleFunc("POST /v1/admin/system/check-updates", admin(s.adminCheckUpdates))
 
 	// Phase F2: read-only enumeration of admin-installed systemd units.
 	// Mutating actions (start/stop/restart/enable/disable) are NOT exposed
@@ -1070,6 +1091,91 @@ func (s *Server) adminSetSystemSetting(w http.ResponseWriter, r *http.Request) {
 	// power_mode) flip on the backend without an agent restart.
 	s.notifySystemSettingChanged(body.Key)
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "key": body.Key, "value": body.Value})
+}
+
+// --- agent auto-update (contract C6) ---
+
+// adminSetUpdatePolicy sets update.agent / update.templates (auto|manual)
+// and update.ring (stable|canary). "unset" cannot be written back.
+func (s *Server) adminSetUpdatePolicy(w http.ResponseWriter, r *http.Request) {
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<10))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	change, err := autoupdate.ParseLocalPolicyParams(raw)
+	if err != nil {
+		_ = s.audit.Append(r.Context(), audit.Entry{
+			Op:           "system.update_policy.set",
+			Actor:        "obachtctl",
+			Result:       audit.ResultDenied,
+			ErrorMessage: err.Error(),
+		})
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	params := map[string]any{"source": "local"}
+	if change.Agent != "" {
+		params["agent"] = change.Agent
+	}
+	if change.Templates != "" {
+		params["templates"] = change.Templates
+	}
+	if change.Ring != "" {
+		params["ring"] = change.Ring
+	}
+	if err := autoupdate.ApplyPolicy(r.Context(), s.store, change); err != nil {
+		_ = s.audit.Append(r.Context(), audit.Entry{
+			Op:            "system.update_policy.set",
+			Actor:         "obachtctl",
+			Result:        audit.ResultError,
+			ParamsSummary: change.Summary(),
+			Params:        params,
+			ErrorMessage:  err.Error(),
+		})
+		writeErr(w, http.StatusInternalServerError, err)
+		return
+	}
+	_ = s.audit.Append(r.Context(), audit.Entry{
+		Op:            "system.update_policy.set",
+		Actor:         "obachtctl",
+		Result:        audit.ResultOK,
+		ParamsSummary: change.Summary(),
+		Params:        params,
+	})
+	if s.updates != nil {
+		s.updates.PolicyChanged()
+	}
+	p := autoupdate.ReadPolicies(r.Context(), s.store)
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent": p.Agent, "templates": p.Templates, "ring": p.Ring})
+}
+
+// adminUpdateStatus returns the C7 status object.
+func (s *Server) adminUpdateStatus(w http.ResponseWriter, r *http.Request) {
+	if s.updates == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("auto-update not configured"))
+		return
+	}
+	writeJSON(w, http.StatusOK, s.updates.Status(r.Context()))
+}
+
+// adminCheckUpdates asks the scheduler for an immediate check. It does not
+// bypass the wait or any other install condition.
+func (s *Server) adminCheckUpdates(w http.ResponseWriter, r *http.Request) {
+	if s.updates == nil {
+		writeErr(w, http.StatusServiceUnavailable, errors.New("auto-update not configured"))
+		return
+	}
+	if err := s.updates.CheckNow(); err != nil {
+		writeErr(w, http.StatusConflict, err)
+		return
+	}
+	_ = s.audit.Append(r.Context(), audit.Entry{
+		Op:     "system.update.check",
+		Actor:  "obachtctl",
+		Result: audit.ResultOK,
+	})
+	writeJSON(w, http.StatusAccepted, map[string]any{"ok": true, "queued": true})
 }
 
 // --- signed-mutation user-key trust store ---
