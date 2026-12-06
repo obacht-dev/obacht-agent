@@ -11,6 +11,7 @@ import (
 	"github.com/obacht-dev/obacht-agent/internal/audit"
 	"github.com/obacht-dev/obacht-agent/internal/basicauth"
 	"github.com/obacht-dev/obacht-agent/internal/manifest"
+	"github.com/obacht-dev/obacht-agent/internal/redirect"
 	"github.com/obacht-dev/obacht-agent/internal/signedmut"
 	"github.com/obacht-dev/obacht-agent/internal/store"
 )
@@ -256,15 +257,31 @@ func (s *Syncer) dispatchSignedMutation(ctx context.Context, m *signedmut.Mutati
 			InstanceID  string `json:"instance_id"`
 			ServiceName string `json:"service"`
 			LocalPort   int    `json:"local_port"`
+			// Redirect binding: 301 to RedirectURL. Only on this signed path,
+			// never IPC/obachtctl, so the URL never lands in a shell argv.
+			RedirectURL          string `json:"redirect_url"`
+			RedirectPreservePath bool   `json:"redirect_preserve_path"`
 		}
 		if err := json.Unmarshal(m.Params, &p); err != nil || p.Domain == "" {
 			return errors.New("invalid params for binding.upsert")
 		}
+		redirectURL := ""
+		if p.RedirectURL != "" {
+			// The api relays signed mutations blindly: this is the
+			// authoritative check. Store the normalised form.
+			u, err := redirect.Normalize(p.RedirectURL, p.Domain, p.RedirectPreservePath)
+			if err != nil {
+				return err
+			}
+			redirectURL = u
+		}
 		if err := s.store.UpsertBinding(ctx, store.IngressBinding{
-			Domain:      p.Domain,
-			InstanceID:  p.InstanceID,
-			ServiceName: p.ServiceName,
-			LocalPort:   p.LocalPort,
+			Domain:               p.Domain,
+			InstanceID:           p.InstanceID,
+			ServiceName:          p.ServiceName,
+			LocalPort:            p.LocalPort,
+			RedirectURL:          redirectURL,
+			RedirectPreservePath: redirectURL != "" && p.RedirectPreservePath,
 		}); err != nil {
 			return err
 		}

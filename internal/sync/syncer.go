@@ -370,7 +370,7 @@ func (s *Syncer) pushTelemetry(ctx context.Context) {
 func (s *Syncer) sendRegister() {
 	ident := compat.Detect("/var/lib/obacht")
 	hostname, _ := os.Hostname()
-	capabilities := []string{"ingress.caddy", "runtime.container", "runtime.compose", "ipc.unix", "progress.v1", "ingress.basic-auth"}
+	capabilities := []string{"ingress.caddy", "runtime.container", "runtime.compose", "ipc.unix", "progress.v1", "ingress.basic-auth", "ingress.redirect"}
 	// Advertise signed-mutation support only when at least one user key is
 	// pinned — the api/webapp route mutations by this capability, and a
 	// device that would deny everything must not attract them.
@@ -499,6 +499,10 @@ func (s *Syncer) pushObserved(ctx context.Context) {
 		InstanceID  string `json:"instance_id"`
 		ServiceName string `json:"service"`
 		LocalPort   int    `json:"local_port,omitempty"`
+		// Redirect bindings: target URL (already validated + normalised)
+		// and whether the request URI is passed through.
+		RedirectURL          string `json:"redirect_url,omitempty"`
+		RedirectPreservePath bool   `json:"redirect_preserve_path,omitempty"`
 	}
 	type domOut struct {
 		Domain         string `json:"domain"`
@@ -556,7 +560,7 @@ func (s *Syncer) pushObserved(ctx context.Context) {
 	}
 	bindings := make([]bindOut, 0, len(binds))
 	for _, b := range binds {
-		bindings = append(bindings, bindOut{Domain: b.Domain, InstanceID: b.InstanceID, ServiceName: b.ServiceName, LocalPort: b.LocalPort})
+		bindings = append(bindings, bindOut{Domain: b.Domain, InstanceID: b.InstanceID, ServiceName: b.ServiceName, LocalPort: b.LocalPort, RedirectURL: b.RedirectURL, RedirectPreservePath: b.RedirectPreservePath})
 	}
 	doms := make([]domOut, 0, len(domains))
 	now := time.Now()

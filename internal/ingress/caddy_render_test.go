@@ -291,3 +291,81 @@ func TestRenderStartingPageAndRetry(t *testing.T) {
 		t.Errorf("unbound site must stay a plain respond:\n%s", free)
 	}
 }
+
+// Redirect bindings render a 301 inside `handle` (so basic_auth guards it),
+// with or without the request URI appended. A corrupt stored target fails
+// closed with a 503 instead of rendering into the Caddyfile.
+func TestRenderRedirectBinding(t *testing.T) {
+	ctx := context.Background()
+	st, err := store.Open(ctx, filepath.Join(t.TempDir(), "agent.db"))
+	if err != nil {
+		t.Fatalf("open store: %v", err)
+	}
+	t.Cleanup(func() { st.Close() })
+
+	for _, d := range []string{"plain.example.com", "keep.example.com", "auth.example.com", "port.example.com"} {
+		if err := st.UpsertDomain(ctx, d, store.DomainStatusReady); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustBind := func(b store.IngressBinding) {
+		t.Helper()
+		if err := st.UpsertBinding(ctx, b); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mustBind(store.IngressBinding{Domain: "plain.example.com", RedirectURL: "https://neu.example.org/start"})
+	mustBind(store.IngressBinding{Domain: "keep.example.com", RedirectURL: "https://neu.example.org/", RedirectPreservePath: true})
+	mustBind(store.IngressBinding{Domain: "auth.example.com", RedirectURL: "https://neu.example.org/"})
+	mustBind(store.IngressBinding{Domain: "port.example.com", LocalPort: 3000})
+	hash := "$2a$10$N9qo8uLOickgx2ZMRZoMyeIjZAgcfl7p92ldGxad68LJZdL17lhWy"
+	if err := st.SetDomainBasicAuth(ctx, "auth.example.com", "admin", hash); err != nil {
+		t.Fatal(err)
+	}
+
+	m := &Manager{store: st, cfg: config.IngressConfig{HTTPPort: 80, HTTPSPort: 443}, log: slog.New(slog.NewTextHandler(io.Discard, nil))}
+	body, summary, err := m.renderCaddyfile(ctx)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+
+	if blk := siteBlock(t, body, "plain.example.com"); !strings.Contains(blk, "\thandle {\n\t\tredir \"https://neu.example.org/start\" 301\n\t}") {
+		t.Errorf("plain redirect wrong:\n%s", blk)
+	}
+	if blk := siteBlock(t, body, "keep.example.com"); !strings.Contains(blk, "redir \"https://neu.example.org{uri}\" 301") {
+		t.Errorf("preserve-path redirect wrong:\n%s", blk)
+	}
+	authBlk := siteBlock(t, body, "auth.example.com")
+	if !strings.Contains(authBlk, "basic_auth") || strings.Index(authBlk, "basic_auth") > strings.Index(authBlk, "handle {") {
+		t.Errorf("basic_auth must precede the redirect handle:\n%s", authBlk)
+	}
+	for _, d := range []string{"plain.example.com", "keep.example.com", "auth.example.com"} {
+		blk := siteBlock(t, body, d)
+		if strings.Contains(blk, "reverse_proxy") {
+			t.Errorf("%s must not reverse_proxy:\n%s", d, blk)
+		}
+		if summary.observed[d] != store.DomainStatusBound {
+			t.Errorf("%s observed = %q, want bound", d, summary.observed[d])
+		}
+	}
+	// The local-port binding renders as before.
+	if blk := siteBlock(t, body, "port.example.com"); !strings.Contains(blk, "reverse_proxy") || strings.Contains(blk, "redir ") {
+		t.Errorf("local-port binding changed:\n%s", blk)
+	}
+
+	// Corrupt the stored target directly (bypasses the upsert validation).
+	if _, err := st.DB().Exec(`UPDATE ingress_bindings SET redirect_url = 'https://x.de/{env.HOME}' WHERE domain = 'plain.example.com'`); err != nil {
+		t.Fatal(err)
+	}
+	body, summary, err = m.renderCaddyfile(ctx)
+	if err != nil {
+		t.Fatalf("render: %v", err)
+	}
+	blk := siteBlock(t, body, "plain.example.com")
+	if strings.Contains(blk, "redir \"") || strings.Contains(blk, "env.HOME") || !strings.Contains(blk, "503") {
+		t.Errorf("corrupt redirect must fail closed:\n%s", blk)
+	}
+	if summary.observed["plain.example.com"] != store.DomainStatusError {
+		t.Errorf("corrupt redirect observed = %q, want error", summary.observed["plain.example.com"])
+	}
+}

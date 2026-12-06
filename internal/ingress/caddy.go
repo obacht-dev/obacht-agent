@@ -36,6 +36,7 @@ import (
 
 	"github.com/obacht-dev/obacht-agent/internal/basicauth"
 	"github.com/obacht-dev/obacht-agent/internal/config"
+	"github.com/obacht-dev/obacht-agent/internal/redirect"
 	"github.com/obacht-dev/obacht-agent/internal/runtime/container"
 	"github.com/obacht-dev/obacht-agent/internal/store"
 )
@@ -393,6 +394,25 @@ func (m *Manager) renderCaddyfile(ctx context.Context) (string, renderSummary, e
 				continue
 			}
 			fmt.Fprintf(&b, "\tbasic_auth {\n\t\t%s %s\n\t}\n", d.BasicAuthUser, d.BasicAuthHash)
+		}
+		if hasBinding && bind.RedirectURL != "" {
+			// Redirect binding: answer every request with a 301. The target was
+			// validated on upsert; validate again here because it is rendered
+			// into the Caddyfile (SEC-12, placeholder expansion). Wrapped in
+			// `handle` so basic_auth (ordered before handle, but AFTER a bare
+			// redir in Caddy's directive order) still guards it.
+			target, err := redirect.Normalize(bind.RedirectURL, d.Domain, bind.RedirectPreservePath)
+			if err != nil {
+				m.log.Warn("invalid redirect target; serving 503", "domain", d.Domain, "err", err)
+				b.WriteString("\trespond \"obacht: redirect target is invalid\" 503\n}\n\n")
+				summary.observed[d.Domain] = store.DomainStatusError
+				summary.lastErrors[d.Domain] = "stored redirect target is invalid; serving 503 until it is set again or removed"
+				continue
+			}
+			fmt.Fprintf(&b, "\thandle {\n\t\tredir %s 301\n\t}\n}\n\n", redirect.Directive(target, bind.RedirectPreservePath))
+			summary.bound++
+			summary.observed[d.Domain] = store.DomainStatusBound
+			continue
 		}
 		if hasBinding {
 			var (

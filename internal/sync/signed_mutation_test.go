@@ -220,6 +220,62 @@ func TestDispatchBindingUpsertDelete(t *testing.T) {
 	}
 }
 
+// Redirect bindings: a valid target is normalised and stored; switching the
+// domain to an instance afterwards clears the redirect; invalid targets and
+// mixed targets are rejected before anything is stored.
+func TestDispatchBindingUpsertRedirect(t *testing.T) {
+	s, st, _ := newDispatchSyncer(t)
+	ctx := context.Background()
+	if err := st.UpsertDomain(ctx, "alt.example.com", store.DomainStatusReady); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.UpsertInstance(ctx, store.Instance{
+		ID: "inst-1", TemplateID: "whoami", Runtime: store.RuntimeContainer,
+		Version: "1.0.0", DesiredState: store.DesiredInstalled,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := s.dispatchSignedMutation(ctx, mutation(t, "binding.upsert", map[string]any{
+		"domain": "alt.example.com", "redirect_url": "HTTPS://Neu.Example.org/", "redirect_preserve_path": true,
+	})); err != nil {
+		t.Fatalf("binding.upsert redirect: %v", err)
+	}
+	binds, _ := st.ListBindings(ctx)
+	if len(binds) != 1 || binds[0].RedirectURL != "https://neu.example.org/" || !binds[0].RedirectPreservePath {
+		t.Fatalf("redirect not stored normalised: %#v", binds)
+	}
+
+	// Switch to an instance: the redirect columns must be cleared.
+	if err := s.dispatchSignedMutation(ctx, mutation(t, "binding.upsert", map[string]any{
+		"domain": "alt.example.com", "instance_id": "inst-1", "service": "web",
+	})); err != nil {
+		t.Fatalf("binding.upsert instance: %v", err)
+	}
+	binds, _ = st.ListBindings(ctx)
+	if len(binds) != 1 || binds[0].RedirectURL != "" || binds[0].RedirectPreservePath || binds[0].InstanceID != "inst-1" {
+		t.Fatalf("stale redirect after rebind: %#v", binds)
+	}
+
+	bad := []map[string]any{
+		{"domain": "alt.example.com", "redirect_url": "https://x.de/{env.HOME}"},
+		{"domain": "alt.example.com", "redirect_url": "javascript:alert(1)"},
+		{"domain": "alt.example.com", "redirect_url": "https://alt.example.com/loop"},
+		{"domain": "alt.example.com", "redirect_url": "https://x.de/?q=1", "redirect_preserve_path": true},
+		{"domain": "alt.example.com", "redirect_url": "https://x.de/", "local_port": 8080},
+		{"domain": "alt.example.com", "redirect_url": "https://x.de/", "instance_id": "inst-1", "service": "web"},
+	}
+	for _, p := range bad {
+		if err := s.dispatchSignedMutation(ctx, mutation(t, "binding.upsert", p)); err == nil {
+			t.Errorf("binding.upsert %v: want error", p)
+		}
+	}
+	binds, _ = st.ListBindings(ctx)
+	if len(binds) != 1 || binds[0].InstanceID != "inst-1" || binds[0].RedirectURL != "" {
+		t.Errorf("rejected upserts must not change the binding: %#v", binds)
+	}
+}
+
 func TestDispatchDomainSetBasicAuth(t *testing.T) {
 	s, st, _ := newDispatchSyncer(t)
 	ctx := context.Background()
