@@ -202,7 +202,17 @@ type Driver struct {
 
 	// prog receives transient phase reports (see internal/progress).
 	prog progress.Reporter
+
+	// runner, when set, replaces the docker CLI invocation (tests). nil runs
+	// the real docker binary.
+	runner CommandRunner
 }
+
+// CommandRunner runs one docker CLI invocation (args without the binary) and
+// returns its output: stdout+stderr when combined is true (error reporting),
+// stdout only otherwise (output that is parsed). Only tests replace the
+// default, via SetCommandRunner.
+type CommandRunner func(ctx context.Context, combined bool, args ...string) ([]byte, error)
 
 // New returns a Driver with the given workspace root.
 func New(root string, secrets SecretProvider, docker DockerCLI, log *slog.Logger) *Driver {
@@ -220,6 +230,24 @@ func (d *Driver) SetImagePuller(fn func(ctx context.Context, instanceID, image s
 // SetProgress wires a progress sink. Must be wired before concurrent use of
 // the driver starts (main.go wires it before the reconciler runs).
 func (d *Driver) SetProgress(p progress.Reporter) { d.prog = progress.OrNop(p) }
+
+// SetCommandRunner replaces the docker CLI invocation. Tests only: lets a
+// test assert the exact commands (e.g. that a stop never runs `down -v`)
+// without a docker daemon.
+func (d *Driver) SetCommandRunner(fn CommandRunner) { d.runner = fn }
+
+// run executes one docker CLI invocation through the runner (tests) or the
+// configured docker binary.
+func (d *Driver) run(ctx context.Context, combined bool, args ...string) ([]byte, error) {
+	if d.runner != nil {
+		return d.runner(ctx, combined, args...)
+	}
+	cmd := d.dockerCmd(ctx, args...)
+	if combined {
+		return cmd.CombinedOutput()
+	}
+	return cmd.Output()
+}
 
 // dockerCmd builds an exec.Cmd for the configured docker CLI + args, with the
 // DOCKER_HOST/DOCKER_CONFIG overlay (Mac) or ambient env (Pi).
@@ -350,12 +378,12 @@ func (d *Driver) Apply(ctx context.Context, instanceID, templateID string, spec 
 	// ingress bootstrap that normally creates obacht-edge never runs.
 	// `network create` is idempotent enough here — a non-zero exit when it
 	// already exists is ignored (the connect below is the real check).
-	_ = d.dockerCmd(ctx, "network", "create", PrimaryEdgeNetwork).Run()
+	_, _ = d.run(ctx, true, "network", "create", PrimaryEdgeNetwork)
 
 	// Connect the primary service container to the edge network so Caddy
 	// can resolve it. docker network connect is idempotent (returns 304).
 	primaryContainer := PrimaryContainerName(instanceID, spec.PrimaryService)
-	if err := d.dockerCmd(ctx, "network", "connect", PrimaryEdgeNetwork, primaryContainer).Run(); err != nil {
+	if _, err := d.run(ctx, true, "network", "connect", PrimaryEdgeNetwork, primaryContainer); err != nil {
 		// "already exists in network" is fine — match on stderr below.
 		// Best-effort: if the container hasn't started yet, the next
 		// reconcile pass will succeed.
@@ -371,8 +399,9 @@ func (d *Driver) Apply(ctx context.Context, instanceID, templateID string, spec 
 	return changed, nil
 }
 
-// Remove tears down the compose project and deletes its workspace +
-// secrets. Idempotent.
+// Remove tears down the compose project for good: containers, networks and
+// volumes (`down -v`), the workspace, the generated secrets and the images.
+// Only for uninstall and orphan GC; a stop uses Stop. Idempotent.
 func (d *Driver) Remove(ctx context.Context, instanceID string) (bool, error) {
 	if err := validateInstanceID(instanceID); err != nil {
 		return false, fmt.Errorf("remove: %w", err)
@@ -415,13 +444,62 @@ func (d *Driver) Remove(ctx context.Context, instanceID string) (bool, error) {
 	return true, nil
 }
 
+// Stop stops the project's running containers and keeps everything else:
+// containers (exited), named and anonymous volumes, networks, the workspace
+// (docker-compose.yml, .env, bind dirs), the generated secrets and the
+// images. A later Apply runs `up -d`, which starts the very same containers
+// again with their data. Returns true when it stopped something; a project
+// that is already stopped is a cheap no-op (one `docker ps`), so the
+// reconciler can call it every pass and re-stops containers a `restart:
+// always` policy brought back after a daemon restart.
+//
+// Stop works by project label, so a missing or broken compose file never
+// blocks it. `compose stop` keeps compose's reverse dependency order; if it
+// fails we fall back to a plain `docker stop` of the labelled containers.
+func (d *Driver) Stop(ctx context.Context, instanceID string) (bool, error) {
+	if err := validateInstanceID(instanceID); err != nil {
+		return false, fmt.Errorf("stop: %w", err)
+	}
+	running, err := d.runningContainers(ctx, instanceID)
+	if err != nil {
+		return false, fmt.Errorf("stop: %w", err)
+	}
+	if len(running) == 0 {
+		return false, nil
+	}
+	out, err := d.run(ctx, true, "compose", "--project-name", ProjectName(instanceID), "stop")
+	if err == nil {
+		return true, nil
+	}
+	d.log.Warn("compose stop by project failed; stopping containers by label",
+		"instance", instanceID, "err", err, "output", strings.TrimSpace(string(out)))
+	args := append([]string{"stop"}, running...)
+	if out, err := d.run(ctx, true, args...); err != nil {
+		return false, fmt.Errorf("docker stop (project %s): %w (output: %s)",
+			ProjectName(instanceID), err, strings.TrimSpace(string(out)))
+	}
+	return true, nil
+}
+
+// runningContainers lists the ids of the project's containers that are
+// running or restarting (the ones a stop has to act on).
+func (d *Driver) runningContainers(ctx context.Context, instanceID string) ([]string, error) {
+	out, err := d.run(ctx, false, "ps", "-q",
+		"--filter", "label=com.docker.compose.project="+ProjectName(instanceID),
+		"--filter", "status=running", "--filter", "status=restarting")
+	if err != nil {
+		return nil, fmt.Errorf("docker ps for %s: %w", instanceID, err)
+	}
+	return strings.Fields(string(out)), nil
+}
+
 // projectImageIDs returns the deduped sha256 image ids of every container
 // (running or stopped) belonging to this instance's compose project. Returns
 // nil — and logs at debug — on any error, since it only feeds best-effort
 // image cleanup that must never break apply/remove.
 func (d *Driver) projectImageIDs(ctx context.Context, instanceID string) []string {
-	idsOut, err := d.dockerCmd(ctx, "ps", "-aq",
-		"--filter", "label=com.docker.compose.project="+ProjectName(instanceID)).Output()
+	idsOut, err := d.run(ctx, false, "ps", "-aq",
+		"--filter", "label=com.docker.compose.project="+ProjectName(instanceID))
 	if err != nil {
 		d.log.Debug("image cleanup: list project containers", "instance", instanceID, "err", err)
 		return nil
@@ -433,7 +511,7 @@ func (d *Driver) projectImageIDs(ctx context.Context, instanceID string) []strin
 	// Resolve each container to its image id (format-agnostic: works whether
 	// the image was pulled by tag or by digest).
 	args := append([]string{"inspect", "--format", "{{.Image}}"}, cids...)
-	out, err := d.dockerCmd(ctx, args...).Output()
+	out, err := d.run(ctx, false, args...)
 	if err != nil {
 		d.log.Debug("image cleanup: inspect project containers", "instance", instanceID, "err", err)
 		return nil
@@ -456,7 +534,7 @@ func (d *Driver) removeImage(ctx context.Context, imageID string) {
 	if imageID == "" {
 		return
 	}
-	if out, err := d.dockerCmd(ctx, "image", "rm", imageID).CombinedOutput(); err != nil {
+	if out, err := d.run(ctx, true, "image", "rm", imageID); err != nil {
 		d.log.Debug("kept image (in use or already gone)", "image", imageID, "out", strings.TrimSpace(string(out)))
 		return
 	}
@@ -500,12 +578,11 @@ type ServiceStatus struct {
 // compose file to still exist on disk). Filters by the project label that
 // `docker compose --project-name obacht-<id>` sets on every container.
 func (d *Driver) Status(ctx context.Context, instanceID string) ([]ServiceStatus, error) {
-	cmd := d.dockerCmd(
-		ctx, "ps", "--all", "--no-trunc",
+	out, err := d.run(
+		ctx, false, "ps", "--all", "--no-trunc",
 		"--filter", "label=com.docker.compose.project="+ProjectName(instanceID),
 		"--format", "{{.Names}}|{{.Label \"com.docker.compose.service\"}}|{{.State}}|{{.Status}}|{{.Image}}",
 	)
-	out, err := cmd.Output()
 	if err != nil {
 		return nil, fmt.Errorf("docker ps for %s: %w", instanceID, err)
 	}
@@ -551,8 +628,7 @@ func (d *Driver) runCompose(ctx context.Context, instanceID string, args ...stri
 		full = append(full, "--env-file", envPath)
 	}
 	full = append(full, args...)
-	cmd := d.dockerCmd(ctx, full...)
-	out, err := cmd.CombinedOutput()
+	out, err := d.run(ctx, true, full...)
 	if err != nil {
 		return fmt.Errorf("docker %s: %w (output: %s)", strings.Join(args, " "), err, strings.TrimSpace(string(out)))
 	}
@@ -564,10 +640,10 @@ func (d *Driver) runCompose(ctx context.Context, instanceID string, args ...stri
 // removes the project's containers, networks and (-v) volumes via the
 // com.docker.compose.project label.
 func (d *Driver) projectDown(ctx context.Context, instanceID string) error {
-	out, err := d.dockerCmd(ctx,
+	out, err := d.run(ctx, true,
 		"compose", "--project-name", ProjectName(instanceID),
 		"down", "-v", "--remove-orphans",
-	).CombinedOutput()
+	)
 	if err != nil {
 		return fmt.Errorf("compose down (project %s): %w (output: %s)",
 			ProjectName(instanceID), err, strings.TrimSpace(string(out)))
@@ -581,19 +657,19 @@ func (d *Driver) projectDown(ctx context.Context, instanceID string) error {
 // and ignored so removal always converges.
 func (d *Driver) forceRemoveByLabel(ctx context.Context, instanceID string) {
 	label := "label=com.docker.compose.project=" + ProjectName(instanceID)
-	if out, err := d.dockerCmd(ctx, "ps", "-aq", "--filter", label).Output(); err == nil {
+	if out, err := d.run(ctx, false, "ps", "-aq", "--filter", label); err == nil {
 		for _, cid := range strings.Fields(string(out)) {
-			_ = d.dockerCmd(ctx, "rm", "-f", "-v", cid).Run()
+			_, _ = d.run(ctx, true, "rm", "-f", "-v", cid)
 		}
 	}
-	if out, err := d.dockerCmd(ctx, "volume", "ls", "-q", "--filter", label).Output(); err == nil {
+	if out, err := d.run(ctx, false, "volume", "ls", "-q", "--filter", label); err == nil {
 		for _, v := range strings.Fields(string(out)) {
-			_ = d.dockerCmd(ctx, "volume", "rm", "-f", v).Run()
+			_, _ = d.run(ctx, true, "volume", "rm", "-f", v)
 		}
 	}
-	if out, err := d.dockerCmd(ctx, "network", "ls", "-q", "--filter", label).Output(); err == nil {
+	if out, err := d.run(ctx, false, "network", "ls", "-q", "--filter", label); err == nil {
 		for _, n := range strings.Fields(string(out)) {
-			_ = d.dockerCmd(ctx, "network", "rm", n).Run()
+			_, _ = d.run(ctx, true, "network", "rm", n)
 		}
 	}
 }
