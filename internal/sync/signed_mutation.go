@@ -217,6 +217,10 @@ func (s *Syncer) dispatchSignedMutation(ctx context.Context, m *signedmut.Mutati
 		}
 		// Soft delete — mark removed, let the reconciler tear down (mirrors
 		// the IPC default; a hard delete would orphan the running container).
+		// The user change is announced BEFORE the row is read: a template
+		// auto-update write can then no longer land between our read and
+		// our write (it would be overwritten with the stale row).
+		s.userChangesInstance(ctx, p.InstanceID)
 		inst, err := s.store.GetInstance(ctx, p.InstanceID)
 		if err != nil {
 			return err
@@ -241,6 +245,8 @@ func (s *Syncer) dispatchSignedMutation(ctx context.Context, m *signedmut.Mutati
 		default:
 			return fmt.Errorf("desired_state must be 'installed' or 'stopped', got %q", p.State)
 		}
+		// Announce the user change before reading the row (see delete).
+		s.userChangesInstance(ctx, p.InstanceID)
 		inst, err := s.store.GetInstance(ctx, p.InstanceID)
 		if err != nil {
 			return err
@@ -316,7 +322,32 @@ func (s *Syncer) dispatchSignedMutation(ctx context.Context, m *signedmut.Mutati
 			return err
 		}
 		if s.updates != nil {
+			// Wakes the agent and the template side alike: blocked reasons
+			// follow the new policy at once.
 			s.updates.PolicyChanged()
+		}
+		s.PushNow()
+		return nil
+
+	case "instance.set_update_policy":
+		// Contract T5: the per-instance override of the template
+		// auto-update, {"instance_id", "auto_update": "inherit"|"off"}.
+		// Strictly validated (unknown fields rejected); the instance must
+		// exist. Audited by the caller like every signed op; pushed at once.
+		change, err := autoupdate.ParseSignedInstancePolicyParams(m.Params)
+		if err != nil {
+			return err
+		}
+		if s.updates != nil {
+			err = s.updates.SetInstanceAutoUpdate(ctx, change.InstanceID, change.AutoUpdate)
+		} else {
+			err = s.store.SetInstanceAutoUpdate(ctx, change.InstanceID, change.AutoUpdate)
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("instance %q not found", change.InstanceID)
+		}
+		if err != nil {
+			return err
 		}
 		s.PushNow()
 		return nil
@@ -459,6 +490,8 @@ func (s *Syncer) dispatchInstanceUpsert(ctx context.Context, m *signedmut.Mutati
 	if p.DesiredState != "" {
 		desired = store.DesiredState(p.DesiredState)
 	}
+	// The user's change wins over a template auto-update in flight.
+	s.userChangesInstance(ctx, p.InstanceID)
 	if err := s.store.UpsertInstance(ctx, store.Instance{
 		ID:           p.InstanceID,
 		TemplateID:   p.TemplateID,

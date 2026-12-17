@@ -138,6 +138,12 @@ func (s *Server) nudgeIngressLoop() {
 // UpdateManager is the subset of *autoupdate.Manager the IPC layer uses.
 type UpdateManager interface {
 	Status(ctx context.Context) autoupdate.Status
+	// InstanceUpdates is the per-instance T6 `update` object (instances
+	// with nothing to say are absent).
+	InstanceUpdates(ctx context.Context, insts []store.Instance) map[string]*autoupdate.InstanceUpdateStatus
+	// SetInstanceAutoUpdate stores a per-instance override and
+	// re-evaluates (store.ErrNotFound for an unknown instance).
+	SetInstanceAutoUpdate(ctx context.Context, instanceID, value string) error
 	CheckNow() error
 	PolicyChanged()
 }
@@ -145,6 +151,20 @@ type UpdateManager interface {
 // SetUpdates wires the auto-update manager for the update-policy,
 // update-status and check-updates endpoints. Must be called before Listen.
 func (s *Server) SetUpdates(u UpdateManager) { s.updates = u }
+
+// instanceChangeNotifier is implemented by *autoupdate.Manager: a local
+// obachtctl change of an instance wins over a template auto-update
+// (contract T4.10).
+type instanceChangeNotifier interface {
+	InstanceChangedByUser(ctx context.Context, instanceID string)
+}
+
+// userChangesInstance must run right before an instance row is written.
+func (s *Server) userChangesInstance(ctx context.Context, instanceID string) {
+	if n, ok := s.updates.(instanceChangeNotifier); ok && n != nil {
+		n.InstanceChangedByUser(ctx, instanceID)
+	}
+}
 
 // SetAudit wires the audit writer used by mutating handlers.
 func (s *Server) SetAudit(w *audit.Writer) { s.audit = w }
@@ -328,6 +348,8 @@ func (s *Server) routes(mux *http.ServeMux) {
 	mux.HandleFunc("POST /v1/admin/system/update-policy", admin(s.adminSetUpdatePolicy))
 	mux.HandleFunc("GET /v1/admin/system/update-status", admin(s.adminUpdateStatus))
 	mux.HandleFunc("POST /v1/admin/system/check-updates", admin(s.adminCheckUpdates))
+	// Template auto-update, per-instance override (contract T5).
+	mux.HandleFunc("POST /v1/admin/instances/{id}/update-policy", admin(s.adminSetInstanceUpdatePolicy))
 
 	// Phase F2: read-only enumeration of admin-installed systemd units.
 	// Mutating actions (start/stop/restart/enable/disable) are NOT exposed
@@ -420,6 +442,7 @@ func (s *Server) adminUpsertInstance(w http.ResponseWriter, r *http.Request) {
 		cfg = string(b)
 	}
 
+	s.userChangesInstance(r.Context(), body.ID)
 	if err := s.store.UpsertInstance(r.Context(), store.Instance{
 		ID:           body.ID,
 		TemplateID:   body.TemplateID,
@@ -478,6 +501,7 @@ func (s *Server) adminDeleteInstance(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
 	hard := r.URL.Query().Get("hard") == "1"
 	if hard {
+		s.userChangesInstance(r.Context(), id)
 		if err := s.store.DeleteInstance(r.Context(), id); err != nil {
 			_ = s.audit.Append(r.Context(), audit.Entry{Op: "instance.delete", Actor: "obachtctl", Target: id, Result: audit.ResultError, ErrorMessage: err.Error(), ParamsSummary: "hard=true"})
 			writeErr(w, http.StatusInternalServerError, err)
@@ -490,6 +514,10 @@ func (s *Server) adminDeleteInstance(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "deleted": id})
 		return
 	}
+	// Announce the user change BEFORE reading the row: a template
+	// auto-update write can then no longer land between our read and our
+	// write (it would be overwritten with the stale row).
+	s.userChangesInstance(r.Context(), id)
 	inst, err := s.store.GetInstance(r.Context(), id)
 	if err != nil {
 		if errors.Is(err, store.ErrNotFound) {
@@ -542,6 +570,19 @@ func (s *Server) adminSetInstanceState(w http.ResponseWriter, r *http.Request) {
 	}
 	if string(inst.DesiredState) == body.State {
 		writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "state": body.State, "noop": true})
+		return
+	}
+	// Announce the user change, then read the row again: a template
+	// auto-update write that landed after the read above would otherwise
+	// be overwritten with the stale row. After the announcement no
+	// auto-update write can land any more.
+	s.userChangesInstance(r.Context(), id)
+	if inst, err = s.store.GetInstance(r.Context(), id); err != nil {
+		if errors.Is(err, store.ErrNotFound) {
+			writeErr(w, http.StatusNotFound, err)
+		} else {
+			writeErr(w, http.StatusInternalServerError, err)
+		}
 		return
 	}
 	inst.DesiredState = store.DesiredState(body.State)
@@ -1150,13 +1191,87 @@ func (s *Server) adminSetUpdatePolicy(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "agent": p.Agent, "templates": p.Templates, "ring": p.Ring})
 }
 
-// adminUpdateStatus returns the C7 status object.
+// updateStatusOut is the body of GET /v1/admin/system/update-status: the
+// C7/T6 device object (exactly payload.system.update) plus the per-instance
+// T6 `update` objects keyed by instance id (empty object when none).
+type updateStatusOut struct {
+	autoupdate.Status
+	Instances map[string]*autoupdate.InstanceUpdateStatus `json:"instances"`
+}
+
+// adminUpdateStatus returns the C7/T6 status objects.
 func (s *Server) adminUpdateStatus(w http.ResponseWriter, r *http.Request) {
 	if s.updates == nil {
 		writeErr(w, http.StatusServiceUnavailable, errors.New("auto-update not configured"))
 		return
 	}
-	writeJSON(w, http.StatusOK, s.updates.Status(r.Context()))
+	out := updateStatusOut{Status: s.updates.Status(r.Context())}
+	if insts, err := s.store.ListInstances(r.Context()); err == nil {
+		out.Instances = s.updates.InstanceUpdates(r.Context(), insts)
+	}
+	if out.Instances == nil {
+		out.Instances = map[string]*autoupdate.InstanceUpdateStatus{}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
+// adminSetInstanceUpdatePolicy sets the per-instance template auto-update
+// override (contract T5): body {"auto_update": "inherit"|"off"}, unknown
+// fields rejected, the instance must exist.
+func (s *Server) adminSetInstanceUpdatePolicy(w http.ResponseWriter, r *http.Request) {
+	id := r.PathValue("id")
+	raw, err := io.ReadAll(io.LimitReader(r.Body, 4<<10))
+	if err != nil {
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	value, err := autoupdate.ParseLocalInstancePolicyParams(raw)
+	if err == nil && id == "" {
+		err = errors.New("instance id is required")
+	}
+	if err != nil {
+		_ = s.audit.Append(r.Context(), audit.Entry{
+			Op:           "instance.update_policy.set",
+			Actor:        "obachtctl",
+			Target:       id,
+			Result:       audit.ResultDenied,
+			ErrorMessage: err.Error(),
+		})
+		writeErr(w, http.StatusBadRequest, err)
+		return
+	}
+	if s.updates != nil {
+		err = s.updates.SetInstanceAutoUpdate(r.Context(), id, value)
+	} else {
+		err = s.store.SetInstanceAutoUpdate(r.Context(), id, value)
+	}
+	params := map[string]any{"instance_id": id, "auto_update": value, "source": "local"}
+	if err != nil {
+		code := http.StatusInternalServerError
+		if errors.Is(err, store.ErrNotFound) {
+			code = http.StatusNotFound
+		}
+		_ = s.audit.Append(r.Context(), audit.Entry{
+			Op:            "instance.update_policy.set",
+			Actor:         "obachtctl",
+			Target:        id,
+			Result:        audit.ResultError,
+			ParamsSummary: "auto_update=" + value,
+			Params:        params,
+			ErrorMessage:  err.Error(),
+		})
+		writeErr(w, code, err)
+		return
+	}
+	_ = s.audit.Append(r.Context(), audit.Entry{
+		Op:            "instance.update_policy.set",
+		Actor:         "obachtctl",
+		Target:        id,
+		Result:        audit.ResultOK,
+		ParamsSummary: "auto_update=" + value,
+		Params:        params,
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "id": id, "auto_update": value})
 }
 
 // adminCheckUpdates asks the scheduler for an immediate check. It does not

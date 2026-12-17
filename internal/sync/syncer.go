@@ -134,13 +134,35 @@ const progressThrottle = 2 * time.Second
 // UpdateManager is the subset of *autoupdate.Manager the syncer uses.
 type UpdateManager interface {
 	Enabled() bool
+	// TemplatesEnabled gates the auto-update.templates.v1 capability.
+	TemplatesEnabled() bool
 	Status(ctx context.Context) autoupdate.Status
+	// InstanceUpdates is the per-instance `update` object (contract T6),
+	// keyed by instance id; instances with nothing to say are absent.
+	InstanceUpdates(ctx context.Context, insts []store.Instance) map[string]*autoupdate.InstanceUpdateStatus
+	// SetInstanceAutoUpdate stores a per-instance override and
+	// re-evaluates (store.ErrNotFound for an unknown instance).
+	SetInstanceAutoUpdate(ctx context.Context, instanceID, value string) error
 	PolicyChanged()
 }
 
 // SetUpdates attaches the auto-update manager (status, capability, policy
 // change notification).
 func (s *Syncer) SetUpdates(u UpdateManager) { s.updates = u }
+
+// instanceChangeNotifier is implemented by *autoupdate.Manager: a user
+// change of an instance wins over a template auto-update (contract T4.10).
+type instanceChangeNotifier interface {
+	InstanceChangedByUser(ctx context.Context, instanceID string)
+}
+
+// userChangesInstance must run right before a user-signed mutation writes
+// an instance row (upsert, state change, delete).
+func (s *Syncer) userChangesInstance(ctx context.Context, instanceID string) {
+	if n, ok := s.updates.(instanceChangeNotifier); ok && n != nil {
+		n.InstanceChangedByUser(ctx, instanceID)
+	}
+}
 
 // SetCompose attaches the compose driver so observed-state pushes can
 // include per-service health for bundle instances.
@@ -406,11 +428,7 @@ func (s *Syncer) sendRegister() {
 	if runtime.GOOS == "linux" && s.powerModeEnabled() {
 		capabilities = append(capabilities, "runtime.system")
 	}
-	// Agent auto-update (contract C7): linux only; on macOS the Mac app
-	// ships the agent and the status reports policy "external".
-	if s.updates != nil && s.updates.Enabled() {
-		capabilities = append(capabilities, autoupdate.Capability)
-	}
+	capabilities = append(capabilities, s.updateCapabilities()...)
 	// Device encryption identity (ANALYSE-E2E-PARAMS-ENCRYPTION §4 Schritt 2):
 	// publish the X25519 pubkey so clients can later encrypt secret-typed
 	// config values to this device. enc-key.v1 = "key published"; the
@@ -449,6 +467,24 @@ func (s *Syncer) sendRegister() {
 	}
 }
 
+// updateCapabilities lists the auto-update capabilities. Agent auto-update
+// (contract C7) and template auto-update (contract T5) are linux only; on
+// macOS the Mac app ships the agent, the status reports policy "external"
+// for the agent and only the policy for templates.
+func (s *Syncer) updateCapabilities() []string {
+	if s.updates == nil {
+		return nil
+	}
+	var out []string
+	if s.updates.Enabled() {
+		out = append(out, autoupdate.Capability)
+	}
+	if s.updates.TemplatesEnabled() {
+		out = append(out, autoupdate.TemplatesCapability)
+	}
+	return out
+}
+
 // powerModeEnabled reads the power_mode flag from system_settings — the same
 // source obachtctl's install-time assertion and the telemetry push use.
 func (s *Syncer) powerModeEnabled() bool {
@@ -476,46 +512,63 @@ func (s *Syncer) pushObserved(ctx context.Context) {
 	if !s.client.Connected() {
 		return
 	}
+	payload, ok := s.observedPayload(ctx)
+	if !ok {
+		return
+	}
+	if err := s.client.Emit("agent:observed_state", payload); err != nil {
+		s.log.Debug("emit observed_state", "err", err)
+	}
+}
+
+// instOut is one element of payload.instances in agent:observed_state.
+type instOut struct {
+	ID            string `json:"id"`
+	TemplateID    string `json:"template_id"`
+	Version       string `json:"version,omitempty"`
+	DesiredState  string `json:"desired_state"`
+	ObservedState string `json:"observed_state,omitempty"`
+	ObservedAt    int64  `json:"observed_at,omitempty"`
+	ErrorMessage  string `json:"error_message,omitempty"`
+	// Echo persisted user config input so the api can retain
+	// device_template_instances.config across snapshot reconciles.
+	Config map[string]any `json:"config,omitempty"`
+	// Spec v2.1+: tell the api which runtime materialised this
+	// instance so the webapp can render the right details panel.
+	Runtime string `json:"runtime,omitempty"`
+	// Spec v2.1+: per-service health for compose bundles. Empty for
+	// single-container instances.
+	ServicesStatus []compose.ServiceStatus `json:"services_status,omitempty"`
+	// Spec v2.9: readiness of the app behind the instance, separate
+	// from observed_state ("" / starting / ready / unhealthy) and the
+	// unix time it last became ready. Driven by the readiness prober
+	// and macOS post_start hooks; transitions push immediately.
+	ServiceReady string `json:"service_ready,omitempty"`
+	ReadyAt      int64  `json:"ready_at,omitempty"`
+	// Template auto-update state of this instance (contract T6). Omitted
+	// entirely when there is nothing to say; never carries a "now".
+	Update *autoupdate.InstanceUpdateStatus `json:"update,omitempty"`
+}
+
+// observedPayload builds the agent:observed_state payload. ok=false when
+// the store could not be read (nothing is pushed then).
+func (s *Syncer) observedPayload(ctx context.Context) (map[string]any, bool) {
 	insts, err := s.store.ListInstances(ctx)
 	if err != nil {
 		s.log.Warn("list instances", "err", err)
-		return
+		return nil, false
 	}
 	binds, err := s.store.ListBindings(ctx)
 	if err != nil {
 		s.log.Warn("list bindings", "err", err)
-		return
+		return nil, false
 	}
 	domains, err := s.store.ListDomains(ctx)
 	if err != nil {
 		s.log.Warn("list domains", "err", err)
-		return
+		return nil, false
 	}
 
-	type instOut struct {
-		ID            string `json:"id"`
-		TemplateID    string `json:"template_id"`
-		Version       string `json:"version,omitempty"`
-		DesiredState  string `json:"desired_state"`
-		ObservedState string `json:"observed_state,omitempty"`
-		ObservedAt    int64  `json:"observed_at,omitempty"`
-		ErrorMessage  string `json:"error_message,omitempty"`
-		// Echo persisted user config input so the api can retain
-		// device_template_instances.config across snapshot reconciles.
-		Config map[string]any `json:"config,omitempty"`
-		// Spec v2.1+: tell the api which runtime materialised this
-		// instance so the webapp can render the right details panel.
-		Runtime string `json:"runtime,omitempty"`
-		// Spec v2.1+: per-service health for compose bundles. Empty for
-		// single-container instances.
-		ServicesStatus []compose.ServiceStatus `json:"services_status,omitempty"`
-		// Spec v2.9: readiness of the app behind the instance, separate
-		// from observed_state ("" / starting / ready / unhealthy) and the
-		// unix time it last became ready. Driven by the readiness prober
-		// and macOS post_start hooks; transitions push immediately.
-		ServiceReady string `json:"service_ready,omitempty"`
-		ReadyAt      int64  `json:"ready_at,omitempty"`
-	}
 	type bindOut struct {
 		Domain      string `json:"domain"`
 		InstanceID  string `json:"instance_id"`
@@ -538,6 +591,10 @@ func (s *Syncer) pushObserved(ctx context.Context) {
 		BasicAuthUser string `json:"basic_auth_user,omitempty"`
 	}
 
+	var updates map[string]*autoupdate.InstanceUpdateStatus
+	if s.updates != nil {
+		updates = s.updates.InstanceUpdates(ctx, insts)
+	}
 	instances := make([]instOut, 0, len(insts))
 	for _, i := range insts {
 		o := instOut{
@@ -547,6 +604,7 @@ func (s *Syncer) pushObserved(ctx context.Context) {
 			DesiredState:  string(i.DesiredState),
 			ObservedState: i.ObservedState,
 			Runtime:       string(i.Runtime),
+			Update:        updates[i.ID],
 		}
 		// SECURITY: the `__input` echo crosses the backend and lands in
 		// device_template_instances.config in plaintext — secret values are
@@ -666,9 +724,7 @@ func (s *Syncer) pushObserved(ctx context.Context) {
 	} else {
 		s.log.Debug("list custom systemd services", "err", err)
 	}
-	if err := s.client.Emit("agent:observed_state", payload); err != nil {
-		s.log.Debug("emit observed_state", "err", err)
-	}
+	return payload, true
 }
 
 // systemPayload builds payload.system of agent:observed_state. nil when the

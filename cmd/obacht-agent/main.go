@@ -203,6 +203,11 @@ func main() {
 
 	// Agent auto-update (contract C4): own goroutine, never blocks reconcile
 	// or sync. Status works everywhere; Run only schedules on linux.
+	// Template auto-update (contract T3/T4) rides on the same scheduler,
+	// linux only (New drops it elsewhere; macOS reports the policy only). It
+	// applies through the reconciler exactly like a signed upsert. The
+	// registry URL comes from the local agent config only and must be https
+	// (http only in a test build via -ldflags, see allowInsecureRegistry).
 	updMgr := autoupdate.New(autoupdate.Options{
 		Store:    st,
 		Audit:    auditW,
@@ -210,6 +215,12 @@ func main() {
 		DeviceID: cfg.Server.DeviceID,
 		Version:  agentVersion,
 		Busy:     rec,
+		Templates: &autoupdate.TemplateOptions{
+			RegistryURL: cfg.Registry.URL,
+			Reconciler:  rec,
+			Health:      templateHealth{rec},
+			Images:      rec,
+		},
 	})
 
 	ipcSrv := ipc.New(cfg.Paths.Socket, st, rec, log.With("component", "ipc"))
@@ -421,3 +432,15 @@ func configOrDefault(p string) string {
 
 // keep imports honest if other packages get added later
 var _ = fmt.Sprintf
+
+// templateHealth adapts the reconciler's health read to the auto-update's
+// facade (the two packages do not import each other).
+type templateHealth struct{ rec *reconciler.Reconciler }
+
+func (h templateHealth) InstanceHealth(ctx context.Context, instanceID string) (autoupdate.InstanceHealth, error) {
+	r, err := h.rec.InstanceHealth(ctx, instanceID)
+	if err != nil {
+		return autoupdate.InstanceHealth{}, err
+	}
+	return autoupdate.InstanceHealth{Observed: r.Observed, Ready: r.Ready, Probed: r.Probed, Running: r.Running}, nil
+}
