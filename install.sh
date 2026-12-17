@@ -1141,8 +1141,12 @@ ok=0
 for i in $(seq 1 60); do
   sleep 2
   if systemctl is-active --quiet "$SERVICE_NAME"; then
-    if journalctl -u "$SERVICE_NAME" --since "180 seconds ago" --no-pager 2>/dev/null \
-        | grep -qE '("msg":"ws connected"|ws connected)'; then
+    # No `grep -q` here: with pipefail, grep leaving early makes journalctl
+    # die of SIGPIPE on a chatty journal and the whole check reads as failed
+    # although the agent is connected (seen on a Pi, v0.9.0). grep -c reads
+    # all of its input.
+    if [ "$(journalctl -u "$SERVICE_NAME" --since "180 seconds ago" --no-pager 2>/dev/null \
+        | grep -cE '("msg":"ws connected"|ws connected)' || true)" -gt 0 ]; then
       ok=1
       break
     fi
