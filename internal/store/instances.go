@@ -112,7 +112,12 @@ func (s *Store) ListInstances(ctx context.Context) ([]Instance, error) {
 }
 
 // DeleteInstance removes an instance row (cascades to dependent tables).
+// Its instance_update row goes too: by the foreign key, and explicitly here
+// so it never depends on the foreign_keys pragma alone.
 func (s *Store) DeleteInstance(ctx context.Context, id string) error {
+	if err := s.DeleteInstanceUpdate(ctx, id); err != nil {
+		return err
+	}
 	_, err := s.db.ExecContext(ctx, `DELETE FROM instances WHERE id = ?`, id)
 	if err != nil {
 		return fmt.Errorf("delete instance %s: %w", id, err)

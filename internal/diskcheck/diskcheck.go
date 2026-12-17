@@ -8,6 +8,7 @@
 package diskcheck
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"strconv"
@@ -78,12 +79,23 @@ func EnsureFreeAtLeast(path string, minBytes uint64) error {
 	// Name the source of the requirement so the user knows whether to free a
 	// little (agent floor) or pick a smaller option / bigger disk (template).
 	if need == minBytes && minBytes > floor {
-		return fmt.Errorf("insufficient disk space: %s free, template requires %s free. Free up space or choose a smaller option and retry",
-			humanize(free), humanize(need))
+		return &lowSpaceError{fmt.Sprintf("insufficient disk space: %s free, template requires %s free. Free up space or choose a smaller option and retry",
+			humanize(free), humanize(need))}
 	}
-	return fmt.Errorf("insufficient disk space: %s free, need at least %s — free up space and retry",
-		humanize(free), humanize(need))
+	return &lowSpaceError{fmt.Sprintf("insufficient disk space: %s free, need at least %s — free up space and retry",
+		humanize(free), humanize(need))}
 }
+
+// ErrInsufficientSpace matches (errors.Is) every error EnsureFree and
+// EnsureFreeAtLeast return, also through wrapping, so a caller can tell "the
+// disk is full" from other pull failures (the template auto-update reports
+// it as disk_low). The message itself is unchanged.
+var ErrInsufficientSpace = errors.New("insufficient disk space")
+
+type lowSpaceError struct{ msg string }
+
+func (e *lowSpaceError) Error() string        { return e.msg }
+func (e *lowSpaceError) Is(target error) bool { return target == ErrInsufficientSpace }
 
 // MiB converts a manifest-style MiB figure to bytes for EnsureFreeAtLeast.
 // Non-positive input (unset field) yields 0, i.e. "floor only" — never a

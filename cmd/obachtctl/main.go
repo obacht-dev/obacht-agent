@@ -157,7 +157,7 @@ func (r *runtime) cmdReconcile(ctx context.Context, args []string) {
 
 func (r *runtime) cmdInstance(ctx context.Context, args []string) {
 	if len(args) == 0 {
-		die("usage: obachtctl instance <list|upsert|remove|secret|set-state>")
+		die("usage: obachtctl instance <list|upsert|remove|secret|set-state|update-policy>")
 	}
 	switch args[0] {
 	case "list":
@@ -170,6 +170,8 @@ func (r *runtime) cmdInstance(ctx context.Context, args []string) {
 		r.instanceSecret(ctx, args[1:])
 	case "set-state":
 		r.instanceSetState(ctx, args[1:])
+	case "update-policy":
+		r.instanceUpdatePolicy(ctx, args[1:])
 	default:
 		die("unknown instance subcommand: %s", args[0])
 	}
@@ -355,12 +357,58 @@ func (r *runtime) instanceSetState(ctx context.Context, args []string) {
 	if *state != "installed" && *state != "stopped" {
 		die("--state must be 'installed' or 'stopped'")
 	}
-	body, _ := json.Marshal(map[string]string{"state": *state})
-	code, resp, err := r.doIPC(ctx, http.MethodPost, "/v1/admin/instances/"+*id+"/state", body)
+	// doIPC marshals its body itself: pass the map, not pre-marshalled bytes
+	// (those were sent as a base64 JSON string and the server answered 400).
+	code, resp, err := r.doIPC(ctx, http.MethodPost, "/v1/admin/instances/"+*id+"/state", map[string]string{"state": *state})
 	if err != nil {
 		die("%v", err)
 	}
 	emit(code, resp)
+}
+
+// instanceUpdatePolicy sets the per-instance template auto-update override
+// over IPC (contract T5): inherit follows the device policy, off never
+// updates this instance unattended. The agent validates again.
+func (r *runtime) instanceUpdatePolicy(ctx context.Context, args []string) {
+	id, value, err := parseInstanceUpdatePolicyArgs(args)
+	if err != nil {
+		die("%v", err)
+	}
+	r.requireIPC()
+	code, out, err := r.doIPC(ctx, http.MethodPost,
+		"/v1/admin/instances/"+url.PathEscape(id)+"/update-policy",
+		map[string]string{"auto_update": value})
+	if err != nil {
+		die("%v", err)
+	}
+	emit(code, out)
+}
+
+const instanceUpdatePolicyUsage = "usage: obachtctl instance update-policy --id ID --auto-update inherit|off"
+
+// parseInstanceUpdatePolicyArgs validates the flags of `instance
+// update-policy`. Pure, so it can be tested without a daemon.
+func parseInstanceUpdatePolicyArgs(args []string) (id, value string, err error) {
+	fs := flag.NewFlagSet("instance update-policy", flag.ContinueOnError)
+	fs.SetOutput(io.Discard)
+	idF := fs.String("id", "", "instance id (required)")
+	valF := fs.String("auto-update", "", "inherit|off (required)")
+	if err := fs.Parse(args); err != nil {
+		return "", "", fmt.Errorf("%v\n%s", err, instanceUpdatePolicyUsage)
+	}
+	if fs.NArg() > 0 {
+		return "", "", fmt.Errorf("unexpected argument %q\n%s", fs.Arg(0), instanceUpdatePolicyUsage)
+	}
+	if *idF == "" || *valF == "" {
+		return "", "", errors.New(instanceUpdatePolicyUsage)
+	}
+	if strings.ContainsAny(*idF, "/?#") {
+		return "", "", fmt.Errorf("--id %q is not a valid instance id", *idF)
+	}
+	if *valF != "inherit" && *valF != "off" {
+		return "", "", fmt.Errorf("--auto-update must be one of inherit|off, got %q", *valF)
+	}
+	return *idF, *valF, nil
 }
 
 // --- domain / ingress commands ---
@@ -1324,6 +1372,8 @@ func usage(w *os.File) {
 	fmt.Fprintln(w, "  instance upsert --id=ID --template=T [--runtime=container|compose|system] [--state=installed|stopped|removed] [--version=V] [--config-file=PATH|-]")
 	fmt.Fprintln(w, "  instance remove --id=ID [--hard]")
 	fmt.Fprintln(w, "  instance secret --id=ID                  (re)issue per-instance IPC secret")
+	fmt.Fprintln(w, "  instance update-policy --id=ID --auto-update=inherit|off")
+	fmt.Fprintln(w, "                                           automatic app updates for one instance")
 	fmt.Fprintln(w, "  domain list                              list domains and bindings (JSON)")
 	fmt.Fprintln(w, "  domain claim --domain=FQDN               request a domain (will be ACME-issued)")
 	fmt.Fprintln(w, "  domain unclaim --domain=FQDN             remove a domain")
@@ -1337,8 +1387,8 @@ func usage(w *os.File) {
 	fmt.Fprintln(w, "  system update-agent [--version=vX.Y.Z|latest]  update the agent now (manual)")
 	fmt.Fprintln(w, "  system update-policy [--agent auto|manual] [--templates auto|manual] [--ring stable|canary]")
 	fmt.Fprintln(w, "                                           set the automatic update policy")
-	fmt.Fprintln(w, "  system update-status                     show the auto-update status (JSON)")
-	fmt.Fprintln(w, "  system check-updates                     check for a new agent release now")
+	fmt.Fprintln(w, "  system update-status                     show the agent and app auto-update status (JSON)")
+	fmt.Fprintln(w, "  system check-updates                     check for agent and app updates now")
 	fmt.Fprintln(w, "  service list                             list custom systemd services (JSON)")
 	fmt.Fprintln(w, "  service start|stop|restart|reload|enable|disable --name=UNIT.service")
 	fmt.Fprintln(w, "                                           control a systemd unit (requires Power Mode)")

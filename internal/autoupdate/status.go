@@ -49,9 +49,34 @@ type LastResult struct {
 	FinishedAt string `json:"finished_at"`
 }
 
-// TemplatesStatus is stored and reported only in part 1.
+// TemplatesStatus is payload.system.update.templates (contract T6): the
+// device policy and the state of the template check. Every key is always
+// present; on platforms without the template scheduler (macOS) only the
+// policy is filled. No "now" field: stable between pushes.
 type TemplatesStatus struct {
-	Policy string `json:"policy"`
+	Policy         string `json:"policy"`
+	LastCheckAt    string `json:"last_check_at"`
+	LastCheckError string `json:"last_check_error"`
+	NextCheckAt    string `json:"next_check_at"`
+}
+
+// InstanceUpdateStatus is the optional `update` object of one element of
+// payload.instances[] (contract T6). The whole object is omitted when there
+// is nothing to say (no override, nothing available, no result); when
+// present every key is, as in AgentStatus. It is built from the
+// instance_update row only (fixed vocabularies, versions, timestamps and
+// the signed manifest notes capped at 500 chars), never from docker output.
+type InstanceUpdateStatus struct {
+	AutoUpdate       string      `json:"auto_update"`
+	AvailableVersion string      `json:"available_version"`
+	AvailableSince   string      `json:"available_since"`
+	InstallAfter     string      `json:"install_after"`
+	Mode             string      `json:"mode"`
+	Security         bool        `json:"security"`
+	Notes            string      `json:"notes"`
+	BlockedReason    string      `json:"blocked_reason"`
+	FailedVersion    string      `json:"failed_version"`
+	LastResult       *LastResult `json:"last_result"`
 }
 
 // availableMeta is persisted in update_state.available_meta_json so the

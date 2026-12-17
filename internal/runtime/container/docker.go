@@ -64,6 +64,13 @@ type Driver struct {
 	// prog receives transient pull/create/start progress for UX feedback.
 	// Never persisted (see internal/progress). Defaults to a no-op.
 	prog progress.Reporter
+
+	// keepImage, when set, is asked before Apply reclaims the image of a
+	// replaced container. Returning true means "keep it, I took note": the
+	// template auto-update holds the previous version's images until its
+	// health gate passed, so a rollback finds them on disk. nil = reclaim at
+	// once (every user-triggered update).
+	keepImage func(instanceID, imageID string) bool
 }
 
 // New returns a Driver pointing at the given unix socket path.
@@ -131,9 +138,26 @@ func (d *Driver) PullImageFor(ctx context.Context, instanceID, image string) err
 	return d.pullIfMissing(ctx, instanceID, image, 0)
 }
 
+// PullImageMin is PullImageFor with the template's free-disk requirement
+// (MiB, 0 = agent floor only). The template auto-update uses it to pull a new
+// version's image while the old container keeps running; a low disk comes
+// back as an error matching diskcheck.ErrInsufficientSpace.
+func (d *Driver) PullImageMin(ctx context.Context, instanceID, image string, minDiskMb int64) error {
+	return d.pullIfMissing(ctx, instanceID, image, diskcheck.MiB(minDiskMb))
+}
+
 // SetProgress wires a progress sink. Must be wired before concurrent use of
 // the driver starts (main.go wires it before the reconciler runs).
 func (d *Driver) SetProgress(p progress.Reporter) { d.prog = progress.OrNop(p) }
+
+// SetImageKeeper wires the hook Apply asks before it reclaims the image of a
+// replaced container (see Driver.keepImage). Wire before the reconciler runs.
+func (d *Driver) SetImageKeeper(fn func(instanceID, imageID string) bool) { d.keepImage = fn }
+
+// RemoveImage best-effort deletes an image by id (not forced: an image a
+// container still uses is kept). Used to reclaim images held back during a
+// template auto-update.
+func (d *Driver) RemoveImage(ctx context.Context, imageID string) { d.removeImageByID(ctx, imageID) }
 
 // Ping verifies that the Docker daemon is reachable.
 func (d *Driver) Ping(ctx context.Context) error {
@@ -452,10 +476,19 @@ func (d *Driver) Apply(ctx context.Context, instanceID, templateID string, spec 
 	if err != nil {
 		return false, err
 	}
+	if existing != nil && existing.Labels["obacht.config.hash"] == hash && existing.State == "running" {
+		return false, nil // already correct
+	}
+
+	// Pull BEFORE the old container goes away: on an update the old version
+	// keeps serving while the new image downloads, and a failed pull (no
+	// network, digest gone upstream, disk full) leaves it running instead of
+	// leaving the instance with no container at all.
+	if err := d.pullIfMissing(ctx, instanceID, spec.Image, diskcheck.MiB(spec.MinDiskMb)); err != nil {
+		return false, fmt.Errorf("pull image %s: %w", spec.Image, err)
+	}
+
 	if existing != nil {
-		if existing.Labels["obacht.config.hash"] == hash && existing.State == "running" {
-			return false, nil // already correct
-		}
 		d.log.Info("recreate container",
 			"instance", instanceID,
 			"reason_state", existing.State,
@@ -465,10 +498,6 @@ func (d *Driver) Apply(ctx context.Context, instanceID, templateID string, spec 
 		if err := d.removeContainer(ctx, existing.ID); err != nil {
 			return false, fmt.Errorf("remove stale container: %w", err)
 		}
-	}
-
-	if err := d.pullIfMissing(ctx, instanceID, spec.Image, diskcheck.MiB(spec.MinDiskMb)); err != nil {
-		return false, fmt.Errorf("pull image %s: %w", spec.Image, err)
 	}
 
 	d.prog.Report(instanceID, progress.PhaseCreating, -1)
@@ -485,8 +514,13 @@ func (d *Driver) Apply(ctx context.Context, instanceID, templateID string, spec 
 	// best-effort. The delete is not forced, so when the image is unchanged (a
 	// config-only recreate) the just-started container still references that
 	// id and dockerd keeps it.
-	if existing != nil {
-		d.removeImageByID(ctx, existing.ImageID)
+	//
+	// During a template auto-update the keeper holds the image instead, so a
+	// rollback still finds the previous version on disk.
+	if existing != nil && existing.ImageID != "" {
+		if d.keepImage == nil || !d.keepImage(instanceID, existing.ImageID) {
+			d.removeImageByID(ctx, existing.ImageID)
+		}
 	}
 	return true, nil
 }

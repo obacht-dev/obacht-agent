@@ -217,6 +217,10 @@ func (s *Syncer) dispatchSignedMutation(ctx context.Context, m *signedmut.Mutati
 		}
 		// Soft delete — mark removed, let the reconciler tear down (mirrors
 		// the IPC default; a hard delete would orphan the running container).
+		// The user change is announced BEFORE the row is read: a template
+		// auto-update write can then no longer land between our read and
+		// our write (it would be overwritten with the stale row).
+		s.userChangesInstance(ctx, p.InstanceID)
 		inst, err := s.store.GetInstance(ctx, p.InstanceID)
 		if err != nil {
 			return err
@@ -241,6 +245,8 @@ func (s *Syncer) dispatchSignedMutation(ctx context.Context, m *signedmut.Mutati
 		default:
 			return fmt.Errorf("desired_state must be 'installed' or 'stopped', got %q", p.State)
 		}
+		// Announce the user change before reading the row (see delete).
+		s.userChangesInstance(ctx, p.InstanceID)
 		inst, err := s.store.GetInstance(ctx, p.InstanceID)
 		if err != nil {
 			return err
@@ -316,7 +322,32 @@ func (s *Syncer) dispatchSignedMutation(ctx context.Context, m *signedmut.Mutati
 			return err
 		}
 		if s.updates != nil {
+			// Wakes the agent and the template side alike: blocked reasons
+			// follow the new policy at once.
 			s.updates.PolicyChanged()
+		}
+		s.PushNow()
+		return nil
+
+	case "instance.set_update_policy":
+		// Contract T5: the per-instance override of the template
+		// auto-update, {"instance_id", "auto_update": "inherit"|"off"}.
+		// Strictly validated (unknown fields rejected); the instance must
+		// exist. Audited by the caller like every signed op; pushed at once.
+		change, err := autoupdate.ParseSignedInstancePolicyParams(m.Params)
+		if err != nil {
+			return err
+		}
+		if s.updates != nil {
+			err = s.updates.SetInstanceAutoUpdate(ctx, change.InstanceID, change.AutoUpdate)
+		} else {
+			err = s.store.SetInstanceAutoUpdate(ctx, change.InstanceID, change.AutoUpdate)
+		}
+		if errors.Is(err, store.ErrNotFound) {
+			return fmt.Errorf("instance %q not found", change.InstanceID)
+		}
+		if err != nil {
+			return err
 		}
 		s.PushNow()
 		return nil
@@ -339,7 +370,11 @@ func (s *Syncer) dispatchSignedMutation(ctx context.Context, m *signedmut.Mutati
 //     flavor (launchd on the host, e.g. Ollama) on darwin, which Phase 5
 //     wires up; systemd system templates stay rejected (no systemd in the VM);
 //  4. power-mode templates are rejected (not wired yet);
-//  5. the manifest is materialised through the SAME code obachtctl uses
+//  5. the manifest must be the requested template (metadata.name ==
+//     template_id) and runnable by this agent (minSpecVersion,
+//     minAgentVersion); the stored version is metadata.version, never the
+//     client-supplied label;
+//  6. the manifest is materialised through the SAME code obachtctl uses
 //     (internal/manifest.BuildInstanceConfig) — no drift.
 func (s *Syncer) dispatchInstanceUpsert(ctx context.Context, m *signedmut.Mutation) error {
 	var p struct {
@@ -372,6 +407,15 @@ func (s *Syncer) dispatchInstanceUpsert(ctx context.Context, m *signedmut.Mutati
 	}
 	if err := manifest.Verify(manifestBytes, sig, manifest.TrustDir()); err != nil {
 		return fmt.Errorf("manifest signature rejected: %w", err)
+	}
+	// Bind the verified manifest to the template it is installed as, and
+	// refuse one this agent cannot run (spec revision, agent version). The
+	// template auto-update runs the same two checks.
+	if err := manifest.CheckBinding(manifestBytes, p.TemplateID); err != nil {
+		return err
+	}
+	if err := manifest.CheckRequirements(manifestBytes, s.agentVersion); err != nil {
+		return err
 	}
 	if rt := manifest.RuntimeType(manifestBytes); rt == "system" {
 		// Which system flavor is allowed on THIS device via the signed path:
@@ -430,7 +474,11 @@ func (s *Syncer) dispatchInstanceUpsert(ctx context.Context, m *signedmut.Mutati
 		userConfig = manifest.ResolveSecretSentinels(userConfig, "")
 	}
 
-	built, err := manifest.BuildInstanceConfig(manifestBytes, userConfig, p.InstanceID, p.TemplateID, p.Version)
+	// The stored version is ALWAYS metadata.version of the verified bytes.
+	// The client's `version` label is ignored on purpose (not an error:
+	// clients may send a stale label); trusting it would let the backend
+	// make the device believe it runs a different version than it does.
+	built, err := manifest.BuildInstanceConfig(manifestBytes, userConfig, p.InstanceID, p.TemplateID, "")
 	if err != nil {
 		return err
 	}
@@ -442,6 +490,8 @@ func (s *Syncer) dispatchInstanceUpsert(ctx context.Context, m *signedmut.Mutati
 	if p.DesiredState != "" {
 		desired = store.DesiredState(p.DesiredState)
 	}
+	// The user's change wins over a template auto-update in flight.
+	s.userChangesInstance(ctx, p.InstanceID)
 	if err := s.store.UpsertInstance(ctx, store.Instance{
 		ID:           p.InstanceID,
 		TemplateID:   p.TemplateID,
