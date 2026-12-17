@@ -101,6 +101,92 @@ func TestDispatchInstanceUpsertContainer(t *testing.T) {
 	}
 }
 
+// The stored version comes from the verified manifest; a stale or forged
+// client `version` label is ignored, not an error.
+func TestDispatchInstanceUpsertIgnoresClientVersion(t *testing.T) {
+	s, st, _ := newDispatchSyncer(t)
+	mb64, sb64 := signWithTestTrust(t, []byte(containerTestManifest))
+	err := s.dispatchSignedMutation(context.Background(), mutation(t, "instance.upsert", map[string]any{
+		"instance_id":      "inst-1",
+		"template_id":      "whoami",
+		"version":          "9.9.9",
+		"user_config":      map[string]any{"name": "blog"},
+		"manifest_b64":     mb64,
+		"manifest_sig_b64": sb64,
+	}))
+	if err != nil {
+		t.Fatalf("dispatch: %v", err)
+	}
+	inst, err := st.GetInstance(context.Background(), "inst-1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if inst.Version != "1.2.3" {
+		t.Fatalf("stored version = %q, want metadata.version 1.2.3", inst.Version)
+	}
+}
+
+// A validly signed manifest of another template must not install under
+// this template id.
+func TestDispatchInstanceUpsertRejectsWrongTemplate(t *testing.T) {
+	s, st, spy := newDispatchSyncer(t)
+	mb64, sb64 := signWithTestTrust(t, []byte(containerTestManifest)) // metadata.name: whoami
+	err := s.dispatchSignedMutation(context.Background(), mutation(t, "instance.upsert", map[string]any{
+		"instance_id":      "inst-1",
+		"template_id":      "vaultwarden",
+		"user_config":      map[string]any{"name": "blog"},
+		"manifest_b64":     mb64,
+		"manifest_sig_b64": sb64,
+	}))
+	if err == nil || !strings.Contains(err.Error(), "does not belong") {
+		t.Fatalf("wrong-template manifest must be rejected, got %v", err)
+	}
+	if spy.count != 0 {
+		t.Error("no reconcile on rejection")
+	}
+	if _, err := st.GetInstance(context.Background(), "inst-1"); err == nil {
+		t.Fatal("rejected upsert stored an instance")
+	}
+}
+
+// A manifest needing a newer spec revision or a newer agent is refused;
+// a non-release agent build ("test" here) skips the agent check only.
+func TestDispatchInstanceUpsertEnforcesRequirements(t *testing.T) {
+	cases := []struct {
+		name, extra, agent string
+		wantErr            string
+	}{
+		{"spec too new", "  minSpecVersion: \"v2.11\"\n", "test", "needs spec v2.11"},
+		{"spec ok numeric", "  minSpecVersion: \"v2.10\"\n", "test", ""},
+		{"spec older", "  minSpecVersion: \"v2.9\"\n", "test", ""},
+		{"agent too old", "  minAgentVersion: \"0.9.0\"\n", "0.8.5", "needs agent 0.9.0"},
+		{"agent ok numeric", "  minAgentVersion: \"0.9.0\"\n", "0.10.0", ""},
+		{"agent dev skips", "  minAgentVersion: \"9.0.0\"\n", "dev", ""},
+		{"agent mac skips", "  minAgentVersion: \"9.0.0\"\n", "mac-abc1234", ""},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			s, _, _ := newDispatchSyncer(t)
+			s.agentVersion = c.agent
+			m := strings.Replace(containerTestManifest, "spec:\n", "spec:\n"+c.extra, 1)
+			mb64, sb64 := signWithTestTrust(t, []byte(m))
+			err := s.dispatchSignedMutation(context.Background(), mutation(t, "instance.upsert", map[string]any{
+				"instance_id":      "inst-1",
+				"template_id":      "whoami",
+				"user_config":      map[string]any{"name": "blog"},
+				"manifest_b64":     mb64,
+				"manifest_sig_b64": sb64,
+			}))
+			if c.wantErr == "" && err != nil {
+				t.Fatalf("unexpected error: %v", err)
+			}
+			if c.wantErr != "" && (err == nil || !strings.Contains(err.Error(), c.wantErr)) {
+				t.Fatalf("err = %v, want containing %q", err, c.wantErr)
+			}
+		})
+	}
+}
+
 func TestDispatchInstanceUpsertRejectsUnsigned(t *testing.T) {
 	s, _, spy := newDispatchSyncer(t)
 	err := s.dispatchSignedMutation(context.Background(), mutation(t, "instance.upsert", map[string]any{
@@ -137,6 +223,7 @@ func TestDispatchInstanceUpsertRejectsSystemRuntime(t *testing.T) {
 	s, _, _ := newDispatchSyncer(t)
 	sysManifest := []byte(`apiVersion: obacht.dev/v2
 metadata:
+  name: foo
   version: "1.0.0"
 spec:
   runtime:

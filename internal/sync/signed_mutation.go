@@ -339,7 +339,11 @@ func (s *Syncer) dispatchSignedMutation(ctx context.Context, m *signedmut.Mutati
 //     flavor (launchd on the host, e.g. Ollama) on darwin, which Phase 5
 //     wires up; systemd system templates stay rejected (no systemd in the VM);
 //  4. power-mode templates are rejected (not wired yet);
-//  5. the manifest is materialised through the SAME code obachtctl uses
+//  5. the manifest must be the requested template (metadata.name ==
+//     template_id) and runnable by this agent (minSpecVersion,
+//     minAgentVersion); the stored version is metadata.version, never the
+//     client-supplied label;
+//  6. the manifest is materialised through the SAME code obachtctl uses
 //     (internal/manifest.BuildInstanceConfig) — no drift.
 func (s *Syncer) dispatchInstanceUpsert(ctx context.Context, m *signedmut.Mutation) error {
 	var p struct {
@@ -372,6 +376,15 @@ func (s *Syncer) dispatchInstanceUpsert(ctx context.Context, m *signedmut.Mutati
 	}
 	if err := manifest.Verify(manifestBytes, sig, manifest.TrustDir()); err != nil {
 		return fmt.Errorf("manifest signature rejected: %w", err)
+	}
+	// Bind the verified manifest to the template it is installed as, and
+	// refuse one this agent cannot run (spec revision, agent version). The
+	// template auto-update runs the same two checks.
+	if err := manifest.CheckBinding(manifestBytes, p.TemplateID); err != nil {
+		return err
+	}
+	if err := manifest.CheckRequirements(manifestBytes, s.agentVersion); err != nil {
+		return err
 	}
 	if rt := manifest.RuntimeType(manifestBytes); rt == "system" {
 		// Which system flavor is allowed on THIS device via the signed path:
@@ -430,7 +443,11 @@ func (s *Syncer) dispatchInstanceUpsert(ctx context.Context, m *signedmut.Mutati
 		userConfig = manifest.ResolveSecretSentinels(userConfig, "")
 	}
 
-	built, err := manifest.BuildInstanceConfig(manifestBytes, userConfig, p.InstanceID, p.TemplateID, p.Version)
+	// The stored version is ALWAYS metadata.version of the verified bytes.
+	// The client's `version` label is ignored on purpose (not an error:
+	// clients may send a stale label); trusting it would let the backend
+	// make the device believe it runs a different version than it does.
+	built, err := manifest.BuildInstanceConfig(manifestBytes, userConfig, p.InstanceID, p.TemplateID, "")
 	if err != nil {
 		return err
 	}

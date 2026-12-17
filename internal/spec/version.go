@@ -16,5 +16,12 @@ const (
 	// v2.4: adds the macOS platform — the `mac` device, `darwin/arm64`, and the
 	// `system` runtime's host-service flavor (launchd-managed host binary, e.g.
 	// Ollama). Materialised + reconciled only on darwin; inert on Pis.
-	SupportedSpecVersion = "v2.4"
+	//
+	// v2.10: spec.update, the signed update classification. Since v0.9.0
+	// this constant is ENFORCED: manifest.CheckRequirements rejects a
+	// manifest whose minSpecVersion is higher (compared numerically, so
+	// v2.10 > v2.9). The agent already handles every revision up to v2.10
+	// (v2.5-v2.9 shipped while this constant still said v2.4, back when it
+	// was telemetry only).
+	SupportedSpecVersion = "v2.10"
 )
