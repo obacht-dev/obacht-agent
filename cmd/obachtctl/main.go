@@ -357,8 +357,9 @@ func (r *runtime) instanceSetState(ctx context.Context, args []string) {
 	if *state != "installed" && *state != "stopped" {
 		die("--state must be 'installed' or 'stopped'")
 	}
-	body, _ := json.Marshal(map[string]string{"state": *state})
-	code, resp, err := r.doIPC(ctx, http.MethodPost, "/v1/admin/instances/"+*id+"/state", body)
+	// doIPC marshals its body itself: pass the map, not pre-marshalled bytes
+	// (those were sent as a base64 JSON string and the server answered 400).
+	code, resp, err := r.doIPC(ctx, http.MethodPost, "/v1/admin/instances/"+*id+"/state", map[string]string{"state": *state})
 	if err != nil {
 		die("%v", err)
 	}
