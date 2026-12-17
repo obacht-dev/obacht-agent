@@ -206,6 +206,12 @@ type Driver struct {
 	// runner, when set, replaces the docker CLI invocation (tests). nil runs
 	// the real docker binary.
 	runner CommandRunner
+
+	// keepImage, when set, is asked before Apply reclaims an image the
+	// update orphaned. Returning true means "keep it, I took note": the
+	// template auto-update holds the previous version's images until its
+	// health gate passed. nil = reclaim at once (user-triggered updates).
+	keepImage func(instanceID, imageID string) bool
 }
 
 // CommandRunner runs one docker CLI invocation (args without the binary) and
@@ -230,6 +236,103 @@ func (d *Driver) SetImagePuller(fn func(ctx context.Context, instanceID, image s
 // SetProgress wires a progress sink. Must be wired before concurrent use of
 // the driver starts (main.go wires it before the reconciler runs).
 func (d *Driver) SetProgress(p progress.Reporter) { d.prog = progress.OrNop(p) }
+
+// SetImageKeeper wires the hook Apply asks before it reclaims an orphaned
+// image (see Driver.keepImage). Wire before the reconciler runs.
+func (d *Driver) SetImageKeeper(fn func(instanceID, imageID string) bool) { d.keepImage = fn }
+
+// RemoveImage best-effort deletes an image by id (non-forced: an image a
+// container still uses is kept). Used to reclaim images held back during a
+// template auto-update.
+func (d *Driver) RemoveImage(ctx context.Context, imageID string) { d.removeImage(ctx, imageID) }
+
+// PrePull renders the bundle exactly as Apply would and pulls every image of
+// it, without touching the running project: the template auto-update pulls a
+// new version while the old one keeps serving. Unlike Apply's best-effort
+// pre-pull, any failure is returned (a low disk matches
+// diskcheck.ErrInsufficientSpace). Rendering may create secrets a new
+// version declares; those are the values Apply would create anyway.
+func (d *Driver) PrePull(ctx context.Context, instanceID string, spec Spec) error {
+	if err := validateInstanceID(instanceID); err != nil {
+		return fmt.Errorf("pre-pull: %w", err)
+	}
+	body, err := d.renderBody(ctx, instanceID, spec)
+	if err != nil {
+		return fmt.Errorf("render: %w", err)
+	}
+	if err := diskcheck.EnsureFreeAtLeast(d.root, diskcheck.MiB(spec.MinDiskMb)); err != nil {
+		return err
+	}
+	// Images this call pulls that were not on disk before. When a later
+	// pull fails they are removed again: a failed pre-pull leaves nothing
+	// behind that no container uses.
+	var pulled []string
+	cleanup := func() {
+		for _, id := range pulled {
+			d.removeImage(context.Background(), id)
+		}
+	}
+	for _, ref := range imageRefs(body) {
+		if d.imagePresent(ctx, ref) {
+			continue
+		}
+		var err error
+		if d.pullImage != nil {
+			err = d.pullImage(ctx, instanceID, ref)
+		} else {
+			_, err = d.run(ctx, true, "pull", ref)
+		}
+		if err != nil {
+			cleanup()
+			return fmt.Errorf("pull %s: %w", ref, err)
+		}
+		if id := d.imageID(ctx, ref); id != "" {
+			pulled = append(pulled, id)
+		}
+	}
+	if err := ctx.Err(); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
+}
+
+// imageID returns the local image id of ref, or "" when it is not on disk.
+func (d *Driver) imageID(ctx context.Context, ref string) string {
+	out, err := d.run(ctx, false, "image", "inspect", "--format", "{{.Id}}", ref)
+	if err != nil {
+		return ""
+	}
+	return strings.TrimSpace(string(out))
+}
+
+// imagePresent reports whether ref is already on disk.
+func (d *Driver) imagePresent(ctx context.Context, ref string) bool {
+	_, err := d.run(ctx, false, "image", "inspect", "--format", "{{.Id}}", ref)
+	return err == nil
+}
+
+// buildKeyRe matches a `build:` key in a compose body.
+var buildKeyRe = regexp.MustCompile(`(?m)^\s+build\s*:`)
+
+// imagesAllPresent reports whether `up` has nothing to pull or build for
+// body: it names at least one image, every one of them is already on disk,
+// and no service builds an image.
+func (d *Driver) imagesAllPresent(ctx context.Context, body string) bool {
+	if buildKeyRe.MatchString(body) {
+		return false
+	}
+	refs := imageRefs(body)
+	if len(refs) == 0 {
+		return false
+	}
+	for _, ref := range refs {
+		if !d.imagePresent(ctx, ref) {
+			return false
+		}
+	}
+	return true
+}
 
 // SetCommandRunner replaces the docker CLI invocation. Tests only: lets a
 // test assert the exact commands (e.g. that a stop never runs `down -v`)
@@ -326,7 +429,13 @@ func (d *Driver) Apply(ctx context.Context, instanceID, templateID string, spec 
 	// Skipped on unchanged reconciles so a healthy instance is never blocked
 	// by a low-disk condition it isn't adding to. d.root shares the image
 	// filesystem on a Pi; fails open elsewhere.
-	if changed {
+	// Also skipped when every image of the body is already on disk: `up`
+	// then pulls nothing (same as the container driver's pullIfMissing).
+	// The template auto-update relies on this: it pre-pulls the new images
+	// after its own disk check, and a second check here would then count
+	// the just-pulled images against the floor and fail an apply (and its
+	// rollback, whose images are still on disk too) that needs no space.
+	if changed && !d.imagesAllPresent(ctx, body) {
 		if err := diskcheck.EnsureFreeAtLeast(d.root, diskcheck.MiB(spec.MinDiskMb)); err != nil {
 			return changed, err
 		}
@@ -392,7 +501,12 @@ func (d *Driver) Apply(ctx context.Context, instanceID, templateID string, spec 
 
 	// Reclaim any images orphaned by the update above (no-op when nothing
 	// changed or no image was replaced).
+	// During a template auto-update the keeper holds them instead, so a
+	// rollback still finds the previous version on disk.
 	for _, id := range preUpImageIDs {
+		if d.keepImage != nil && d.keepImage(instanceID, id) {
+			continue
+		}
 		d.removeImage(ctx, id)
 	}
 

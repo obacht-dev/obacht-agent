@@ -358,7 +358,9 @@ func TestEnsureDefaultsFreshInstall(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := ReadPolicies(ctx, st)
-	if p.Agent != PolicyAuto || p.Templates != PolicyAuto || p.Ring != RingStable {
+	// Templates default to unset during the canary phase
+	// (freshInstallTemplatesPolicy); the agent keeps part 1's auto.
+	if p.Agent != PolicyAuto || p.Templates != PolicyUnset || p.Ring != RingStable {
 		t.Errorf("fresh install defaults = %+v", p)
 	}
 	// Bootstrap later stores a JWT: the next start must not flip anything.
@@ -401,8 +403,83 @@ func TestEnsureDefaultsKeepsExisting(t *testing.T) {
 		t.Fatal(err)
 	}
 	p := ReadPolicies(ctx, st)
-	if p.Agent != PolicyManual || p.Ring != RingCanary || p.Templates != PolicyAuto {
+	if p.Agent != PolicyManual || p.Ring != RingCanary || p.Templates != PolicyUnset {
 		t.Errorf("got %+v", p)
+	}
+}
+
+// v0.9.0: an update.templates = auto left by part 1 goes back to unset,
+// exactly once; manual and unset are kept; update.agent is untouched.
+func TestEnsureDefaultsResetsTemplatesOnce(t *testing.T) {
+	st, w := openStore(t)
+	ctx := context.Background()
+	_ = st.SetMeta(ctx, "device_jwt", "jwt")
+	_ = st.SetSystemSetting(ctx, KeyAgentPolicy, PolicyAuto)
+	_ = st.SetSystemSetting(ctx, KeyTemplatesPolicy, PolicyAuto)
+	_ = st.SetSystemSetting(ctx, KeyRing, RingStable)
+	if err := EnsureDefaults(ctx, st, w); err != nil {
+		t.Fatal(err)
+	}
+	p := ReadPolicies(ctx, st)
+	if p.Templates != PolicyUnset || p.Agent != PolicyAuto {
+		t.Fatalf("after reset: %+v", p)
+	}
+	if v, err := st.GetMeta(ctx, templatesResetMetaKey); err != nil || v == "" {
+		t.Fatalf("reset marker not written: %q %v", v, err)
+	}
+	// The owner opts in afterwards: later starts never reset it again.
+	if err := ApplyPolicy(ctx, st, PolicyChange{Templates: PolicyAuto}); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		if err := EnsureDefaults(ctx, st, w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p := ReadPolicies(ctx, st); p.Templates != PolicyAuto {
+		t.Fatalf("owner's auto was reset again: %+v", p)
+	}
+}
+
+func TestEnsureDefaultsResetKeepsManual(t *testing.T) {
+	st, w := openStore(t)
+	ctx := context.Background()
+	_ = st.SetMeta(ctx, "device_jwt", "jwt")
+	_ = st.SetSystemSetting(ctx, KeyTemplatesPolicy, PolicyManual)
+	if err := EnsureDefaults(ctx, st, w); err != nil {
+		t.Fatal(err)
+	}
+	if p := ReadPolicies(ctx, st); p.Templates != PolicyManual {
+		t.Fatalf("manual changed: %+v", p)
+	}
+	if _, err := st.GetMeta(ctx, templatesResetMetaKey); err != nil {
+		t.Fatalf("marker must be written even when nothing was reset: %v", err)
+	}
+}
+
+// A fresh install built with freshInstallTemplatesPolicy=auto keeps auto:
+// the reset runs before the defaults on the very first start.
+func TestEnsureDefaultsTemplatesBuildFlag(t *testing.T) {
+	old := freshInstallTemplatesPolicy
+	t.Cleanup(func() { freshInstallTemplatesPolicy = old })
+	freshInstallTemplatesPolicy = PolicyAuto
+	st, w := openStore(t)
+	ctx := context.Background()
+	for i := 0; i < 2; i++ {
+		if err := EnsureDefaults(ctx, st, w); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if p := ReadPolicies(ctx, st); p.Templates != PolicyAuto {
+		t.Fatalf("templates build flag ignored: %+v", p)
+	}
+	freshInstallTemplatesPolicy = "bogus"
+	st2, w2 := openStore(t)
+	if err := EnsureDefaults(ctx, st2, w2); err != nil {
+		t.Fatal(err)
+	}
+	if p := ReadPolicies(ctx, st2); p.Templates != PolicyUnset {
+		t.Fatalf("invalid build flag must fall back to unset: %+v", p)
 	}
 }
 
@@ -1074,7 +1151,9 @@ func TestRunStopsAndDarwinSkips(t *testing.T) {
 
 // --- status (C7) ---
 
-// contractStatus is the C7 example from the contract, verbatim.
+// contractStatus is the C7 example from the part-1 contract, with
+// `templates` grown to the part-2 shape (contract T6). Without a template
+// updater the check fields are empty.
 const contractStatus = `{
   "schema": 1,
   "agent": {
@@ -1102,7 +1181,8 @@ const contractStatus = `{
       "finished_at": "2026-12-06T12:01:10Z"
     }
   },
-  "templates": { "policy": "unset" }
+  "templates": { "policy": "unset", "last_check_at": "", "last_check_error": "",
+    "next_check_at": "" }
 }`
 
 // keyShape maps every object path to its sorted keys and every leaf to its

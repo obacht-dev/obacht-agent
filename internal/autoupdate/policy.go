@@ -1,7 +1,11 @@
 // Package autoupdate is the device side of the agent auto-update (contract
 // C4 to C7): the update policy, the daily check against the signed release
 // index, the install decision, the update journal written by the
-// self-update wrapper, and the status the agent reports.
+// self-update wrapper, and the status the agent reports. The template
+// auto-update (part 2, contract T3/T4, templates*.go) rides on the same
+// scheduler: it checks the template registry after the agent check and
+// applies at most one signed, harmless template update per tick through the
+// normal reconciler path, with a health gate and rollback.
 //
 // SECURITY: the device decides. Nothing in here takes a version, a source
 // or a policy from the backend. The policy changes only through a
@@ -59,6 +63,18 @@ const deviceJWTMetaKey = "device_jwt"
 // back to unset.
 var freshInstallPolicy = PolicyAuto
 
+// freshInstallTemplatesPolicy is the first-start default of update.templates
+// on a device that has not enrolled yet (template auto-update, part 2).
+// "unset" during the canary phase: the owner opts in. A later build flips it
+// with -ldflags "-X github.com/obacht-dev/obacht-agent/internal/autoupdate.freshInstallTemplatesPolicy=auto".
+// Anything other than auto/manual/unset falls back to unset. Existing
+// devices always get unset, like update.agent.
+var freshInstallTemplatesPolicy = PolicyUnset
+
+// templatesResetMetaKey marks (in agent_meta) that the one-time v0.9.0
+// reset of update.templates ran. See resetTemplatesPolicyOnce.
+const templatesResetMetaKey = "update_templates_reset_v0_9_0"
+
 // Policies is the stored policy triple.
 type Policies struct {
 	Agent     string
@@ -94,9 +110,15 @@ func validStoredPolicy(v string) bool {
 // (contract C4). It must run BEFORE bootstrap on every start: an existing
 // device already holds a device_jwt and gets "unset" (the owner is asked
 // first); a fresh install has no JWT yet on its first start and gets
-// freshInstallPolicy ("auto"). The ring defaults to "stable". Present keys
-// are never touched. Each default written is audited (actor "agent").
+// freshInstallPolicy ("auto") for update.agent and
+// freshInstallTemplatesPolicy ("unset" for now) for update.templates. The
+// ring defaults to "stable". Present keys are never touched, except by the
+// one-time update.templates reset (resetTemplatesPolicyOnce) that runs
+// first. Each default written is audited (actor "agent").
 func EnsureDefaults(ctx context.Context, st *store.Store, w *audit.Writer) error {
+	if err := resetTemplatesPolicyOnce(ctx, st, w); err != nil {
+		return err
+	}
 	settings, err := st.AllSystemSettings(ctx)
 	if err != nil {
 		return fmt.Errorf("read system settings: %w", err)
@@ -107,18 +129,22 @@ func EnsureDefaults(ctx context.Context, st *store.Store, w *audit.Writer) error
 	} else if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return fmt.Errorf("read device_jwt: %w", err)
 	}
-	policyDefault := PolicyUnset
+	agentDefault, templatesDefault := PolicyUnset, PolicyUnset
 	source := "existing_device"
 	if !enrolled {
-		policyDefault = freshInstallPolicy
-		if !validStoredPolicy(policyDefault) {
-			policyDefault = PolicyUnset
+		agentDefault = freshInstallPolicy
+		if !validStoredPolicy(agentDefault) {
+			agentDefault = PolicyUnset
+		}
+		templatesDefault = freshInstallTemplatesPolicy
+		if !validStoredPolicy(templatesDefault) {
+			templatesDefault = PolicyUnset
 		}
 		source = "fresh_install"
 	}
 	defaults := []struct{ key, value string }{
-		{KeyAgentPolicy, policyDefault},
-		{KeyTemplatesPolicy, policyDefault},
+		{KeyAgentPolicy, agentDefault},
+		{KeyTemplatesPolicy, templatesDefault},
 		{KeyRing, RingStable},
 	}
 	for _, d := range defaults {
@@ -136,6 +162,42 @@ func EnsureDefaults(ctx context.Context, st *store.Store, w *audit.Writer) error
 			ParamsSummary: d.key + "=" + d.value + " source=" + source,
 			Params:        map[string]any{"key": d.key, "value": d.value, "source": source},
 		})
+	}
+	return nil
+}
+
+// resetTemplatesPolicyOnce undoes a part-1 default exactly once. Agent
+// v0.8.x wrote update.templates = auto on fresh installs although nothing
+// acted on it; from v0.9.0 the value really installs template updates, so
+// it must be an owner decision. On the first start of this version an
+// "auto" goes back to "unset" (manual or unset stay as they are). The
+// agent_meta marker makes it run once per device, so an "auto" the owner
+// sets later is never touched again.
+func resetTemplatesPolicyOnce(ctx context.Context, st *store.Store, w *audit.Writer) error {
+	if _, err := st.GetMeta(ctx, templatesResetMetaKey); err == nil {
+		return nil
+	} else if !errors.Is(err, store.ErrNotFound) {
+		return fmt.Errorf("read %s: %w", templatesResetMetaKey, err)
+	}
+	settings, err := st.AllSystemSettings(ctx)
+	if err != nil {
+		return fmt.Errorf("read system settings: %w", err)
+	}
+	if settings[KeyTemplatesPolicy] == PolicyAuto {
+		if err := st.SetSystemSetting(ctx, KeyTemplatesPolicy, PolicyUnset); err != nil {
+			return fmt.Errorf("reset %s: %w", KeyTemplatesPolicy, err)
+		}
+		_ = w.Append(ctx, audit.Entry{
+			Op:            "system.update_policy.reset",
+			Actor:         "agent",
+			Target:        KeyTemplatesPolicy,
+			Result:        audit.ResultOK,
+			ParamsSummary: KeyTemplatesPolicy + "=" + PolicyUnset + " was=" + PolicyAuto + " source=v0.9.0_reset",
+			Params:        map[string]any{"key": KeyTemplatesPolicy, "value": PolicyUnset, "was": PolicyAuto, "source": "v0.9.0_reset"},
+		})
+	}
+	if err := st.SetMeta(ctx, templatesResetMetaKey, "1"); err != nil {
+		return fmt.Errorf("write %s: %w", templatesResetMetaKey, err)
 	}
 	return nil
 }

@@ -90,6 +90,9 @@ type Options struct {
 	DeviceID string
 	Version  string // running agent version, leading v stripped
 	Busy     BusyReporter
+	// Templates enables the template auto-update (contract T3/T4). nil =
+	// agent update only.
+	Templates *TemplateOptions
 }
 
 // Manager owns the agent auto-update: scheduler, journal and status.
@@ -120,6 +123,9 @@ type Manager struct {
 	mu        sync.Mutex
 	nextCheck time.Time
 	onChange  func()
+
+	// tpl is the template auto-update; nil when not configured.
+	tpl *templateUpdater
 }
 
 // New builds a Manager with production defaults.
@@ -147,7 +153,30 @@ func New(o Options) *Manager {
 		resched:     make(chan struct{}, 1),
 	}
 	m.startCmd = m.startDetached
+	// The template scheduler runs on linux only in this release (contract
+	// T5): on macOS the policy is reported, nothing is checked or applied.
+	if t := o.Templates; t != nil && t.Reconciler != nil && t.Health != nil && m.goos == "linux" {
+		m.tpl = newTemplateUpdater(m, *t)
+	}
 	return m
+}
+
+// TemplatesEnabled reports whether this agent runs the template auto-update
+// (linux with the template options wired). It gates the
+// auto-update.templates.v1 capability.
+func (m *Manager) TemplatesEnabled() bool { return m.Enabled() && m.tpl != nil }
+
+// InstanceChangedByUser must be called right BEFORE a user-signed (or
+// local obachtctl) upsert, state change or delete of an instance is
+// written: the user always wins (contract T4.10). An in-flight automatic
+// update of that instance is abandoned without rollback (it writes nothing
+// after this returns) and pending auto state (available, attempting) is
+// cleared; the next check finds the candidate again. Never blocks long.
+func (m *Manager) InstanceChangedByUser(ctx context.Context, instanceID string) {
+	if m.tpl == nil || instanceID == "" {
+		return
+	}
+	m.tpl.userChanged(ctx, instanceID)
 }
 
 // Enabled reports whether this platform runs the agent auto-update
@@ -188,9 +217,11 @@ func (m *Manager) CheckNow() error {
 	return nil
 }
 
-// PolicyChanged tells the scheduler the policy or ring changed so it
-// re-evaluates the blocked reason and its next wake (no fetch, no
-// install from this path). It also requests an immediate observed-state
+// PolicyChanged tells the scheduler a policy (device agent/templates, ring,
+// or a per-instance override) changed so it re-evaluates the blocked
+// reasons and its next wake. Nothing is fetched or installed from this
+// path: a template install still starts only from the regular tick, with
+// a freshly verified manifest. It also requests an immediate observed-state
 // push. Non-blocking.
 func (m *Manager) PolicyChanged() {
 	if m.Enabled() {
@@ -256,6 +287,12 @@ func (m *Manager) Run(ctx context.Context) {
 // slot just because the user answered the policy prompt in the meantime.
 func (m *Manager) afterPolicyChange(ctx context.Context, pending time.Time) time.Time {
 	m.reevaluate(ctx)
+	if m.tpl != nil {
+		// Wake the template side: blocked reasons follow the new policy at
+		// once (policy, instance_off, waiting...). The next housekeeping
+		// tick installs what became installable.
+		m.tpl.refresh(ctx)
+	}
 	next := m.nextWake(ctx, m.now())
 	if !pending.IsZero() && pending.Before(next) {
 		return pending
@@ -342,9 +379,19 @@ func (m *Manager) nextWake(ctx context.Context, now time.Time) time.Time {
 
 // --- check ---
 
-// check fetches and verifies the release index, updates the state and,
-// when every condition holds, starts the wrapper.
+// check is one scheduler run: the agent check, then the template check
+// (contract T3: "after the agent check") and a template tick.
 func (m *Manager) check(ctx context.Context) {
+	m.checkAgent(ctx)
+	if m.tpl != nil {
+		m.tpl.check(ctx)
+		m.tpl.tick(ctx)
+	}
+}
+
+// checkAgent fetches and verifies the release index, updates the state and,
+// when every condition holds, starts the wrapper.
+func (m *Manager) checkAgent(ctx context.Context) {
 	now := m.now().UTC()
 	st, err := m.st.GetUpdateState(ctx, component)
 	if err != nil {
@@ -454,7 +501,13 @@ func clearAvailable(st *store.UpdateState) {
 	st.InstallAfter = time.Time{}
 }
 
+// isBusy: the reconciler has real work, or a template update (or its
+// restart recovery) is in flight. The agent never restarts itself in the
+// middle of a template attempt.
 func (m *Manager) isBusy() bool {
+	if m.tpl.isActive() {
+		return true
+	}
 	if m.busy == nil {
 		return false
 	}
@@ -573,6 +626,9 @@ func (m *Manager) startDetached(name string, args ...string) error {
 func (m *Manager) housekeeping(ctx context.Context) {
 	changed := m.processJournal(ctx)
 	if m.settle(ctx) {
+		changed = true
+	}
+	if m.tpl != nil && m.tpl.tick(ctx) {
 		changed = true
 	}
 	if changed {
@@ -746,6 +802,14 @@ func (m *Manager) Status(ctx context.Context) Status {
 	if !m.Enabled() {
 		out.Agent = AgentStatus{Policy: PolicyExternal, CurrentVersion: m.version}
 		return out
+	}
+	if m.tpl != nil {
+		if ts, err := m.st.GetUpdateState(ctx, templatesComponent); err == nil {
+			out.Templates.LastCheckAt = rfc3339(ts.LastCheckAt)
+			out.Templates.LastCheckError = ts.LastCheckError
+		}
+		// Same scheduler: the template check runs with every check.
+		out.Templates.NextCheckAt = rfc3339(m.getNextCheck())
 	}
 	st, err := m.st.GetUpdateState(ctx, component)
 	if err != nil {

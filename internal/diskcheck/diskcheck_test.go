@@ -1,6 +1,8 @@
 package diskcheck
 
 import (
+	"errors"
+	"fmt"
 	"os"
 	"strconv"
 	"strings"
@@ -113,5 +115,24 @@ func TestMiB(t *testing.T) {
 	}
 	if got := MiB(40960); got != 40960<<20 {
 		t.Errorf("MiB(40960) = %d", got)
+	}
+}
+
+// Every low-disk error matches ErrInsufficientSpace, also wrapped, and keeps
+// its message (the template auto-update maps it to disk_low).
+func TestEnsureFreeErrorIsInsufficientSpace(t *testing.T) {
+	t.Setenv(MinFreeBytesEnv, "18446744073709551615")
+	err := EnsureFreeAtLeast(t.TempDir(), 0)
+	if err == nil {
+		t.Skip("free space could not be measured here")
+	}
+	if !errors.Is(fmt.Errorf("pull: %w", err), ErrInsufficientSpace) {
+		t.Errorf("%v does not match ErrInsufficientSpace", err)
+	}
+	if !strings.HasPrefix(err.Error(), "insufficient disk space: ") {
+		t.Errorf("message changed: %q", err)
+	}
+	if errors.Is(errors.New("pull failed"), ErrInsufficientSpace) {
+		t.Error("an unrelated error matched")
 	}
 }

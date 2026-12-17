@@ -120,6 +120,15 @@ type Reconciler struct {
 	workActiveReal bool
 	workActiveSig  string
 	inlineActive   int
+
+	// applyResult is the last apply outcome per instance (template
+	// auto-update health gate, see autoupdate.go). Guarded by workMu.
+	applyResult map[string]applyOutcome
+
+	// held: instances whose orphaned images the drivers keep instead of
+	// reclaiming, during a template auto-update (see HoldImages).
+	holdMu sync.Mutex
+	held   map[string][]heldImage
 }
 
 // applyJob carries everything the worker needs so steady-state drains do no
@@ -157,7 +166,7 @@ func New(st *store.Store, docker *container.Driver, log *slog.Logger, interval t
 	if interval <= 0 {
 		interval = 30 * time.Second
 	}
-	return &Reconciler{
+	r := &Reconciler{
 		store:          st,
 		docker:         docker,
 		system:         system.New(log),
@@ -168,13 +177,24 @@ func New(st *store.Store, docker *container.Driver, log *slog.Logger, interval t
 		workPending:    map[string]bool{},
 		workKick:       make(chan struct{}, 1),
 		handled:        map[string]string{},
+		applyResult:    map[string]applyOutcome{},
+		held:           map[string][]heldImage{},
 		prog:           progress.Nop{},
 	}
+	if docker != nil {
+		docker.SetImageKeeper(r.keepImageFor(store.RuntimeContainer))
+	}
+	return r
 }
 
 // SetCompose wires a compose driver. Optional: nil disables compose-runtime
 // instances (they are skipped with a warning).
-func (r *Reconciler) SetCompose(c *compose.Driver) { r.compose = c }
+func (r *Reconciler) SetCompose(c *compose.Driver) {
+	r.compose = c
+	if c != nil {
+		c.SetImageKeeper(r.keepImageFor(store.RuntimeCompose))
+	}
+}
 
 // SetIngress wires an ingress manager. It is Apply()-ed by a dedicated
 // ingress loop (own trigger + ticker) so domain operations converge even
@@ -744,10 +764,12 @@ func (r *Reconciler) applyContainer(ctx context.Context, inst store.Instance, ob
 			return false
 		}
 		r.log.Error("parse spec", "instance", inst.ID, "err", err)
+		r.recordApply(inst, false)
 		return false
 	}
 	if err := r.injectIPC(ctx, inst.ID, &spec); err != nil {
 		r.log.Error("inject ipc", "instance", inst.ID, "err", err)
+		r.recordApply(inst, false)
 		return false
 	}
 	if err := spec.ExpandSecrets(ctx, inst.ID, r.store); err != nil {
@@ -806,6 +828,7 @@ func (r *Reconciler) applyContainer(ctx context.Context, inst store.Instance, ob
 	if applied || (state == "installed" && inst.ObservedState != "installed") {
 		r.beginReadiness(ctx, inst)
 	}
+	r.recordApply(inst, true)
 	return applied || state != inst.ObservedState
 }
 
@@ -965,6 +988,7 @@ func (r *Reconciler) readinessTarget(inst store.Instance, bound map[string]strin
 // that was a transition (drives the immediate push — a repeatedly failing
 // instance must not re-push an identical snapshot every retry).
 func (r *Reconciler) recordObservedError(ctx context.Context, inst store.Instance, cause error) bool {
+	r.recordApply(inst, false)
 	if err := r.store.SetObservedState(ctx, inst.ID, "error", cause.Error()); err != nil {
 		r.log.Warn("record observed error", "instance", inst.ID, "err", err)
 		return false
@@ -1204,6 +1228,7 @@ func (r *Reconciler) applyCompose(ctx context.Context, inst store.Instance) bool
 	if applied || inst.ObservedState != "installed" {
 		r.beginReadiness(ctx, inst)
 	}
+	r.recordApply(inst, true)
 	return applied || inst.ObservedState != "installed"
 }
 
