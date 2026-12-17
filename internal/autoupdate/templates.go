@@ -422,6 +422,7 @@ func (t *templateUpdater) evaluateRow(u *store.InstanceUpdate, inst store.Instan
 		Version:        u.AvailableVersion,
 		FailedVersions: u.FailedVersions,
 		LastAttemptAt:  u.LastAttemptAt,
+		LastAttemptTo:  lastAttemptVersion(u),
 		Busy:           live.busy,
 		AgentFirst:     live.agentFirst,
 		DiskOK:         true,

@@ -232,6 +232,10 @@ type tplDecision struct {
 	Version        string // the candidate
 	FailedVersions string
 	LastAttemptAt  time.Time
+	// LastAttemptTo is the version the last attempt was for. The back-off
+	// only holds for that same version: a newer release (for example the
+	// fix for a failed one) is tried right away, as in part 1.
+	LastAttemptTo string
 
 	Busy       bool // reconciler has real work
 	AgentFirst bool // an agent self-update is installable or in flight
@@ -257,7 +261,7 @@ func decideTemplate(d tplDecision) (bool, string) {
 		return false, BlockedWaiting
 	case failedContains(d.FailedVersions, d.Version):
 		return false, BlockedFailedBefore
-	case !d.LastAttemptAt.IsZero() && d.Now.Sub(d.LastAttemptAt) < attemptBackoff:
+	case !d.LastAttemptAt.IsZero() && d.LastAttemptTo == d.Version && d.Now.Sub(d.LastAttemptAt) < attemptBackoff:
 		return false, BlockedBackoff
 	case d.Busy:
 		return false, BlockedBusy
@@ -296,4 +300,16 @@ func parseTemplateMeta(s string) templateMeta {
 	var m templateMeta
 	_ = json.Unmarshal([]byte(s), &m)
 	return m
+}
+
+// lastAttemptVersion is the version the most recent attempt on this instance
+// was for: the one in flight, else the target of the last result.
+func lastAttemptVersion(u *store.InstanceUpdate) string {
+	if u.AttemptingVersion != "" {
+		return u.AttemptingVersion
+	}
+	if r := ParseTemplateResult(u.LastResultJSON); r != nil {
+		return r.To
+	}
+	return ""
 }
